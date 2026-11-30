@@ -426,7 +426,7 @@ async function cloneVoiceFromDataUrl(dataUrl: string, model: string): Promise<st
     if (/FAIL|ERROR/i.test(st)) break;
   }
   settings.tts.speakerId = voiceId;
-  rememberSpeakerId("aliyun", voiceId);
+  rememberSpeakerId(ttsVoiceSlot("aliyun"), voiceId);
   saveSettings(settings);
   ttsApiKey = key;
   ttsPlayer.setConfig(settings.tts.enabled, key, voiceId, settings.assistant.outputLanguage ?? "");
@@ -460,14 +460,41 @@ async function cloneVoiceFromFile(file: File, model: string, onStep?: (msg: stri
  * 只用一个字段的话，切到百炼填了 voice_id，再切回火山就是"火山念百炼的 ID"——
  * 不出声还查不出原因。所以每次切换都把旧的存进 speakerIds，把新的取出来。
  */
-function rememberSpeakerId(provider: string, id: string): void {
-  const ids = (settings.tts.speakerIds ??= {});
-  if (provider === "aliyun") ids.aliyun = id;
-  else ids.volc = id;
+/**
+ * 音色 ID 与语言都按「供应商:模型」分槽。
+ *
+ * 百炼的音色绑定 target_model（换模型必须换 voice_id），各模型能念的语言也不一样，
+ * 所以只按供应商记会串：切到 v3.5-plus 再切回来，音色和语言都不是原来那个了。
+ */
+function ttsVoiceSlot(provider?: string, model?: string): string {
+  const p = (provider ?? settings.tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc";
+  if (p !== "aliyun") return "volc";
+  const m = model ?? settings.tts.aliyunModel ?? "cosyvoice-v3.5-flash";
+  return `aliyun:${m || "cosyvoice-v3.5-flash"}`;
 }
-function restoreSpeakerId(provider: string): void {
+/** 老存档只有 volc / aliyun 两个键：当成"该供应商默认模型"的槽来读 */
+function slotFallbackKey(slot: string): string {
+  return slot.startsWith("aliyun") ? "aliyun" : "volc";
+}
+function rememberSpeakerId(slot: string, id: string): void {
+  const ids = (settings.tts.speakerIds ??= {});
+  ids[slot] = id;
+}
+function restoreSpeakerId(slot: string): void {
   const ids = settings.tts.speakerIds ?? {};
-  settings.tts.speakerId = (provider === "aliyun" ? ids.aliyun : ids.volc) ?? "";
+  settings.tts.speakerId = ids[slot] ?? ids[slotFallbackKey(slot)] ?? "";
+}
+function rememberLanguage(slot: string, code: string): void {
+  const langs = (settings.tts.languages ??= {});
+  langs[slot] = code;
+}
+function restoreLanguage(slot: string): void {
+  const langs = settings.tts.languages ?? {};
+  const saved = langs[slot] ?? langs[slotFallbackKey(slot)] ?? "";
+  const provider = slot.startsWith("aliyun") ? "aliyun" : "volc";
+  const model = slot.startsWith("aliyun:") ? slot.slice("aliyun:".length) : "";
+  // 换模型后这个语言可能已经不支持了：降级成「自动」，别带着念不出的值去请求
+  settings.assistant.outputLanguage = sanitizeOutputLanguage(saved, provider, model);
 }
 
 /** 供应商/Key 变了之后统一重推一次播放器配置 + 让面板刷新「已配置」 */
@@ -3271,7 +3298,16 @@ function showTtsDialog(savedKey: string) {
     if (modelSel) {
       modelSel.onchange = () => {
         absorb();
+        // 换模型 = 换槽：音色 ID 和语言都取那个模型自己记住的（百炼音色绑定 target_model）
+        const prevSlot = ttsVoiceSlot(provider, draftModel);
         draftModel = modelSel.value;
+        const nextSlot = ttsVoiceSlot(provider, draftModel);
+        if (prevSlot !== nextSlot) {
+          const ids = settings.tts.speakerIds ?? {};
+          const langs = settings.tts.languages ?? {};
+          draftSpeaker = ids[nextSlot] ?? "";
+          draftLang = langs[nextSlot] ?? "";
+        }
         const losing = !ttsLanguageOptions(provider, modelSel.value).some(([code]) => code === draftLang);
         if (losing && draftLang) {
           toast("这个模型不支持刚才选的语言，已改成「自动」", "info");
@@ -3332,12 +3368,18 @@ function showTtsDialog(savedKey: string) {
         return;
       }
     }
-    // 换供应商时先把上一家的音色 ID 存起来，再把这一家的写进去（两家 ID 不通用）
-    const prevProv = settings.tts.provider === "aliyun" ? "aliyun" : "volc";
-    if (prevProv !== provider) rememberSpeakerId(prevProv, settings.tts.speakerId ?? "");
+    // 音色 ID 与语言都按「供应商:模型」分槽：先存旧槽，再切到新槽
+    const prevSlot = ttsVoiceSlot(settings.tts.provider, settings.tts.aliyunModel);
+    const nextSlot = ttsVoiceSlot(provider, draftModel);
+    if (prevSlot !== nextSlot) {
+      rememberSpeakerId(prevSlot, settings.tts.speakerId ?? "");
+      rememberLanguage(prevSlot, settings.assistant.outputLanguage ?? "");
+    }
     settings.tts.provider = provider;
+    if (provider === "aliyun") settings.tts.aliyunModel = draftModel;
     settings.tts.speakerId = draftSpeaker;
-    rememberSpeakerId(provider, draftSpeaker);
+    rememberSpeakerId(nextSlot, draftSpeaker);
+    if (prevSlot !== nextSlot) restoreLanguage(nextSlot);
     if (provider === "aliyun") {
       settings.tts.aliyunHost = draftHost;
       settings.tts.aliyunModel = draftModel;
@@ -3345,6 +3387,7 @@ function showTtsDialog(savedKey: string) {
     // 语言只有一份（assistant.outputLanguage）：所有产出文字的出口都读它，
     // 这样"选方言"才能同时管到回复口吻和朗读口音，不用两处各改一遍。
     settings.assistant.outputLanguage = sanitizeOutputLanguage(draftLang, provider, draftModel);
+    rememberLanguage(ttsVoiceSlot(provider, draftModel), settings.assistant.outputLanguage);
     // 只写当前供应商那一槽，另一家的 Key 原样保留
     await invoke("set_tts_key", { apiKey: draftKeys[provider] ?? "", provider: ttsKeySlot(provider) }).catch(() => {});
     saveSettings(settings);
@@ -4388,7 +4431,9 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   // 换语音供应商时要把"上一家的音色 ID"先记下来（deepAssign 之后就读不到了）。
   // 用可选链：单测里的 settings 可能根本没有 tts 这一组。
   const prevTtsProvider: string | null = patch?.tts ? (settings.tts?.provider ?? "volc") : null;
+  const prevTtsModel = settings.tts?.aliyunModel ?? "";
   const prevTtsSpeaker = settings.tts?.speakerId ?? "";
+  const prevTtsLanguage = settings.assistant?.outputLanguage ?? "";
   const { boundsPadding, ...otherPatch } = patch;
   deepAssign(settings as unknown as Record<string, unknown>, otherPatch);
   if (boundsPadding && typeof boundsPadding === "object") {
@@ -4467,10 +4512,21 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   // 单测跑这段函数时没有播放器和 Key 缓存，用 typeof 守住（绝不写裸调用）。
   if (changed.has("tts") && typeof reloadTtsConfig === "function") {
     const nextProv = settings.tts?.provider ?? "volc";
-    if (typeof rememberSpeakerId === "function" && prevTtsProvider !== null && prevTtsProvider !== nextProv) {
-      rememberSpeakerId(prevTtsProvider, prevTtsSpeaker);
-      restoreSpeakerId(nextProv);
+    const prevSlot = ttsVoiceSlot(prevTtsProvider ?? "volc", prevTtsModel);
+    const nextSlot = ttsVoiceSlot(nextProv, settings.tts?.aliyunModel ?? "");
+    if (typeof rememberSpeakerId === "function" && prevSlot !== nextSlot) {
+      // 换供应商或换模型都算换槽：旧槽的音色与语言先存下来，再取新槽的
+      rememberSpeakerId(prevSlot, prevTtsSpeaker);
+      rememberLanguage(prevSlot, prevTtsLanguage);
+      restoreSpeakerId(nextSlot);
+      restoreLanguage(nextSlot);
       saveSettingsRaw(settings);
+    } else if (typeof rememberSpeakerId === "function" && Object.prototype.hasOwnProperty.call(patch?.tts ?? {}, "speakerId")) {
+      // 同一槽里改了音色 ID：记进当前槽
+      rememberSpeakerId(nextSlot, settings.tts?.speakerId ?? "");
+    }
+    if (typeof rememberLanguage === "function" && settings.assistant && Object.prototype.hasOwnProperty.call(patch?.assistant ?? {}, "outputLanguage")) {
+      rememberLanguage(nextSlot, settings.assistant.outputLanguage ?? "");
     }
     void reloadTtsConfig();
   }

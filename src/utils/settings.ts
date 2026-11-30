@@ -311,7 +311,21 @@ export interface Settings {
      * 音色 ID 按供应商各记一份：火山是 Speaker ID、百炼是 voice_id，两家不通用。
      * `speakerId` 始终是"当前这家在用的那个"，切供应商时从这份里取回，避免互相覆盖。
      */
-    speakerIds?: { volc?: string; aliyun?: string };
+    /**
+     * 音色 ID 按「供应商:模型」各记一份。
+     *
+     * 百炼的音色**绑定 target_model**（换模型必须换 voice_id），火山也只有自己那套 Speaker ID，
+     * 所以只按供应商记是不够的：切到 v3.5-plus 再切回来，ID 就串了。
+     * 老存档里只有 volc / aliyun 两个键，读取时按"该供应商的默认模型"兜底。
+     */
+    speakerIds?: Record<string, string>;
+    /**
+     * 每个模型上次用的语言（含方言）也各记一份。
+     *
+     * 模型能念的语言本来就不一样（v2 只有中英、v3.5 有 16 种方言），
+     * 所以换模型时不能沿用上一个模型的语言，得各自记住。
+     */
+    languages?: Record<string, string>;
     /**
      * 气泡文字跟语音同步（默认开）。
      *
@@ -467,6 +481,8 @@ const DEFAULTS: Settings = {
     provider: "volc",
     aliyunHost: "",
     aliyunModel: "cosyvoice-v3.5-flash",
+    speakerIds: {},
+    languages: {},
     syncBubble: true,
     ssmlBreath: true,
     dialectGloss: true,
