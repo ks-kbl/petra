@@ -151,7 +151,7 @@ const sc = ol.dialectOf("zh-sichuan");
 check("方言配方有典型用词", !!sc && /啥子|要得|巴适/.test(sc.words), sc && sc.words);
 check("方言配方有语气描述", !!sc && sc.tone.length > 0, sc && sc.tone);
 check("方言配方有语速/停顿倍率", !!sc && sc.rate > 0 && sc.pause > 0, sc && `${sc.rate}/${sc.pause}`);
-check("★ 方言指令明确要求短句断句", /短/.test(scInstr) && /断/.test(scInstr), scInstr);
+check("★ 方言指令要求按意思说完整句，而非每几个字加标点", /说完整一句/.test(scInstr) && /别每几个字/.test(scInstr), scInstr);
 check("★ 方言指令带上该方言的典型用词", /啥子|要得|巴适/.test(scInstr), scInstr);
 check("★ 方言指令要求口语化、不许念稿", /口语|不是.{0,4}念稿|口头禅/.test(scInstr), scInstr);
 check("不同方言的语速确实不同", ol.dialectOf("zh-dongbei").rate !== ol.dialectOf("zh-yunnan").rate);

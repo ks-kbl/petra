@@ -2033,13 +2033,12 @@ async function sendTurn(text: string) {
   if (recognizer?.isRecording()) recognizer.cancel();
   if (busy || clearingHistory) return;
   markConversationActivity();
+  const provider = loadSettings().tts.provider === "aliyun" ? "aliyun" : "volc";
+  const ttsKey = await invoke<string>("get_tts_key", { provider }).catch(() => "");
+  // 等本机取 Key 时设置可能已切换，重新取一致的音色和语言，且不得把旧厂商 Key 带过去。
   const s = loadSettings();
-  // Key 按供应商分槽：这里必须带上当前那一家，否则百炼用户会拿到火山的空槽
-  // （表现就是"气泡演完了但一点声音都没有"）。
-  const ttsKey = await invoke<string>("get_tts_key", {
-    provider: (s.tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc",
-  }).catch(() => "");
-  ttsPlayer.setConfig(s.tts.enabled, ttsKey, s.tts.speakerId, s.assistant.outputLanguage ?? "");
+  const sameProvider = (s.tts.provider === "aliyun" ? "aliyun" : "volc") === provider;
+  ttsPlayer.setConfig(s.tts.enabled, sameProvider ? ttsKey : undefined, s.tts.speakerId, s.assistant.outputLanguage, s.tts);
   // 新消息开始就掐掉上一段语音：否则旧回复还在朗读，新回复的语音排在旧队列后面，
   // 用户听到的内容和屏幕上的新回复完全对不上。
   if (s.tts.enabled) ttsPlayer.stop();

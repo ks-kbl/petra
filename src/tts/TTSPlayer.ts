@@ -19,10 +19,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { loadSettings } from "../utils/settings";
 import { dialectOf, ttsDialectInstruction } from "../utils/outputLanguage";
+import { DEFAULT_ALIYUN_VOICE_MODEL, ttsProvider } from "./voiceProfiles";
 import { factorForMark, parseProsodyMarks, windowForMark, type ProsodyMark } from "./prosodyMarks";
 import { holdWake, releaseWake } from "../audio/wakeGate";
-import { takeSpeechSegment, flushSpeechSegment, speechLimits, type SpeechBoundary } from "./sentenceSplit";
-import { stretchFillerInChannels, fillerStretchFor, isBareFiller, interjectionFor, lowpass, estimatePeriod, stretchVoiced, spliceStretched } from "./prosody";
+import { hasSentenceEnd, takeSpeechSentence, type SpeechBoundary } from "./sentenceSplit";
+import { stretchFillerInChannels, fillerStretchFor, interjectionFor, lowpass, estimatePeriod, stretchVoiced, spliceStretched } from "./prosody";
 
 interface QueueItem {
   text: string;
@@ -61,9 +62,7 @@ const ELLIPSIS_RE = /(…|…{2,}|\.{2,})$/;
  * 两轮调整的历史，别再来回踩：
  * ① 旧 `new Audio()` 队列时代句末只留 70ms，但每段本身带着几百毫秒静音 padding，
  *    听起来"一顿一顿"，于是调到 300ms/350ms/500ms；
- * ② 2026-11 改成**整段合成**（speechLimits：首段 8~48 字、之后 26~140 字）之后，
- *    切成几段的次数大幅减少，段内的换气由模型自己给：此时 300ms 反而变成新的机械感，
- *    所以整体收窄到 句末 220ms / 换行 260ms / 段落 450ms / 省略号 400ms / 逗号 50ms。
+ * ② 等完整一句再合成，句内换气由模型自己给；播放器只在句子之间留白。
  * 判据只有一条：段与段之间听起来像"一口气说完中间换了个气"，而不是"停顿了"。
  */
 const PAUSE_SENTENCE = 0.22;
@@ -274,7 +273,7 @@ export function sanitizeSpeechText(text: string): string {
     .replace(/^\s*>+\s?/gm, "")
     // Markdown 列表符号/序号不读："- 第一点" → "第一点"
     .replace(/^\s*[-*+]\s+/gm, "")
-    .replace(/^\s*\d+[.)、]\s*/gm, "")
+    .replace(/^[ \t]*\d+(?:[.)][ \t]+|、[ \t]*)/gm, "")
     .replace(/\n---\n[\s\S]*$/, "")
     // 语音标签：正常情况由服务端解析掉；万一这次请求退回了标准参数，
     // 标签会被**原样念出来**（"cot text 开心"），所以这里再兜一层
@@ -286,7 +285,7 @@ export function sanitizeSpeechText(text: string): string {
     .replace(/^\s*\|?[\s:|-]{4,}\|?\s*$/gm, "")
     .replace(/\|/g, " ")
     // 段内残留的换行换成逗号：合成引擎按标点换气，直接压成空格就没有停顿了
-    // （短行会被"攒够长度再送"合并成一段，合并后行与行之间的换行就落在这里）
+    // （非句末换行留在同一句里，由模型自然换气）
     .replace(/\s*[\r\n]+\s*/g, "，")
     // 换行紧跟在上一个标点后面时会拼出「。，」「？，」这种双标点：
     // 合成引擎会当成两个停顿，读出来是一声多余的空拍，所以把它抹平。
@@ -346,6 +345,8 @@ class TTSPlayer {
   private apiKey = "";
   private speakerId = "";
   private language = "";
+  private voice = { provider: ttsProvider(undefined), model: "", endpoint: "" };
+  private keyRequest: Promise<string> | null = null;
   private queue: QueueItem[] = [];
   private speaking = false;
   private buffer = "";
@@ -371,12 +372,8 @@ class TTSPlayer {
   private testPlayback?: { prosody: boolean; error?: string; finish?: (error?: string) => void };
   /** 多轮上下文 id：同一段回复共用，让几句之间的语气连贯 */
   private sectionId = "";
-  /** 这条回复已经送出去几段：决定下一段攒多长（见 speechLimits） */
-  private spokenSegments = 0;
   /** 最近送合成的原文（最多两条）：作为 context_texts 喂给下一段，保住跨句语调 */
   private recentTexts: string[] = [];
-  /** 被单独切出来、但还没找到"下一句"可拼的语气词（如「嗯……」） */
-  private pendingPrefix = "";
   muted = false;
 
   /** 兜底播放时正在响的元素（Web Audio 路径用不到） */
@@ -479,107 +476,77 @@ class TTSPlayer {
     if (t !== this.emotionTag) this.emotionTag = t;
   }
 
-  setConfig(enabled: boolean, apiKey: string, speakerId: string, language = "") {
+  setConfig(
+    enabled: boolean, apiKey: string | undefined, speakerId: string, language = "",
+    tts = loadSettings().tts,
+  ) {
+    const provider = ttsProvider(tts.provider);
+    const model = provider === "aliyun" ? tts.aliyunModel?.trim() || DEFAULT_ALIYUN_VOICE_MODEL : "";
+    const endpoint = provider === "aliyun" ? tts.aliyunHost?.trim() ?? "" : "";
+    const providerChanged = provider !== this.voice.provider;
+    const changed = providerChanged || model !== this.voice.model || endpoint !== this.voice.endpoint ||
+      speakerId !== this.speakerId || language !== this.language;
+    if (!enabled || changed || (apiKey !== undefined && apiKey !== this.apiKey && Boolean(this.apiKey))) this.stop();
+    if (providerChanged || apiKey !== undefined) {
+      this.apiKey = apiKey ?? "";
+      this.keyRequest = null;
+    }
+    this.voice = { provider, model, endpoint };
     this.enabled = enabled;
-    this.apiKey = apiKey;
     this.speakerId = speakerId;
     this.language = language;
-    if (!enabled) this.stop();
-    // 传进来的 Key 可能是"上一家供应商"的（Key 现在按供应商分槽存），
-    // 这里按当前供应商再确认一次 —— 以前每个调用点各自去取 Key，漏一个就整段静音。
-    void this.resolveKey().catch(() => {});
+    if (enabled && speakerId) void this.resolveKey();
   }
 
-  /**
-   * 按**当前供应商**取语音 Key（带缓存）。
-   *
-   * 为什么放在播放器里：Key 有火山的和百炼的两把，以前每个调用点都得自己
-   * `invoke("get_tts_key")` 并记住带上 provider —— 漏一个（比如主聊天那条路）
-   * 就会拿到空 Key，然后在 pushDelta 里静默 return：气泡演完、一个字都没念。
-   */
-  private keyCache = new Map<string, string>();
-  private async resolveKey(): Promise<string> {
-    const provider = (loadSettings().tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc";
-    const cached = this.keyCache.get(provider);
-    if (cached) return cached;
-    const key = await invoke<string>("get_tts_key", { provider }).catch(() => "");
-    if (key) {
-      this.keyCache.set(provider, key);
-      this.apiKey = key;
-    }
-    return key;
+  /** 同一厂商的等待合并；切换/更新后，迟到的旧 Key 不得写回当前配置。 */
+  private resolveKey(): Promise<string> {
+    if (this.apiKey) return Promise.resolve(this.apiKey);
+    if (this.keyRequest) return this.keyRequest;
+    const request = invoke<string>("get_tts_key", { provider: this.voice.provider }).catch(() => "").then((key) => {
+      if (this.keyRequest === request) {
+        this.apiKey = key;
+        this.keyRequest = null;
+      }
+      return key;
+    });
+    this.keyRequest = request;
+    return request;
   }
 
-  /**
-   * 语音输出是否**真的**配置好了（开关 + Key + 音色都齐）。
-   *
-   * 气泡淡出时机要按这个判断：以前调用方读的是 `settings.tts.apiKey`，而那个字段
-   * 从来没被赋值（Key 存在 Rust 里，前端只在 setConfig 时传一次），条件恒 false，
-   * 于是「等播完再淡出」永远是死代码，长回复的气泡在朗读到一半时就消失了。
-   */
   get configured(): boolean {
-    if (!this.enabled || !this.apiKey || !this.speakerId) return false;
-    // 百炼的域名里带业务空间 ID，没填接口地址等于没配好：这时候还返回 true，
-    // 气泡会"等语音播完"空等到超时。
-    if ((loadSettings().tts.provider ?? "volc") === "aliyun") {
-      return Boolean((loadSettings().tts.aliyunHost ?? "").trim());
-    }
-    return true;
+    return Boolean(this.enabled && this.apiKey && this.speakerId &&
+      (this.voice.provider !== "aliyun" || this.voice.endpoint));
   }
 
   pushDelta(delta: string) {
-    // 不再用 apiKey 做守卫：Key 是异步按供应商取的，拿它当门禁会让"还没取到"变成永久静音；\n    // 真没 Key 时由 preload 里明确报错。\n    if (!this.enabled || !this.speakerId) return;
-    if (this.stopped) return;
+    if (!this.enabled || !this.speakerId || this.stopped) return;
     this.buffer += delta;
-    // 遇到翻译分隔符，只读前面的外文原文
-    if (this.buffer.includes("\n---")) {
-      this.buffer = this.buffer.split("\n---")[0];
+    // 分隔符后是翻译，不朗读；分隔符前没标点的最后一句仍要说完。
+    const translation = this.buffer.search(/\r?\n[ \t]*---/);
+    if (translation >= 0) {
+      this.buffer = this.buffer.slice(0, translation);
+      this.drainSentences(true);
       this.stopped = true;
+    } else {
+      this.drainSentences(false);
     }
-    // 攒够一段再送。门槛是**前紧后松**的：
-    //   第一段小（8~48 字，先出声再说），之后每段 26~140 字（把两三句合成一次）。
-    // 为什么必须变长：每句单独合成 = 每句重新起调、句间没有连读，这正是"像朗读"的根因。
-    // 单换行也不再断句（softNewline），只有空行（段落）才真的切。
-    let seg: { segment: string; rest: string; boundary: SpeechBoundary } | null = null;
-    // 方言说得更碎：把每段的字数上限压下来，让"一句一个意思"真的落到分段上，
-    // 否则模型给了短句、播放器又拼回长段，听起来还是一口气念完。
-    const limits = speechLimits(this.spokenSegments);
-    const ttsSettings = loadSettings().tts;
-    // 百炼这边"一句一请求"最明显（用户反馈粤语尤其一字一顿）：把短句攒到 40 字再合成，
-    // 接缝少一半；火山那条路保持原样，免得动到已经调好的节奏。
-    if (this.spokenSegments > 0 && (ttsSettings.provider ?? "volc") === "aliyun") {
-      limits.minChars = Math.max(limits.minChars ?? 0, 40);
-      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
+  }
+
+  private drainSentences(finished: boolean) {
+    let part;
+    while ((part = takeSpeechSentence(this.buffer, finished))) {
+      this.buffer = part.rest;
+      this.enqueue(part.segment, "sentence");
     }
-    if (dialectOf(loadSettings().assistant.outputLanguage ?? "")) {
-      // 方言最容易"一字一顿"，根因是**每句话都单独合成**：方言的句子本来就短，
-      // 一句一请求 = 每句都有完整开头收尾语调 + 段间停顿，听着就是一个字一个字蹦。
-      // 所以把短句攒起来合并成一段再合成（首段仍保持短，保证第一声出得快）。
-      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
-      if (this.spokenSegments > 0) limits.minChars = Math.max(limits.minChars ?? 0, 60);
-    }
-    while ((seg = takeSpeechSegment(this.buffer, limits))) {
-      this.buffer = seg.rest;
-      // 单独一声「嗯……」先收着，等后面那句一起送：两次独立起调会变成两声"嗯"。
-      // 注意是"收着继续等"，不是"原地不动"——原地不动会让整条回复等到流结束才开口。
-      if (isBareFiller(seg.segment) && seg.rest.trim()) {
-        this.pendingPrefix += seg.segment;
-        break;
-      }
-      const text = this.pendingPrefix ? this.pendingPrefix + seg.segment : seg.segment;
-      this.pendingPrefix = "";
-      this.enqueue(text, seg.boundary);
+    if (finished) {
+      const tail = this.buffer.trim();
+      if (tail) this.enqueue(tail);
+      this.buffer = "";
     }
   }
 
   flush() {
-    if (!this.enabled) return;
-    if (!this.stopped) {
-      const rest = flushSpeechSegment(this.buffer);
-      const tail = this.pendingPrefix ? this.pendingPrefix + rest : rest;
-      if (tail) this.enqueue(tail);
-    }
-    this.pendingPrefix = "";
+    if (this.enabled && !this.stopped) this.drainSentences(true);
     this.buffer = "";
     this.stopped = false;
   }
@@ -592,9 +559,7 @@ class TTSPlayer {
     // 新一段回复 = 新的语气上下文，section_id 重新生成
     this.sectionId = "";
     this.emotionTag = "neutral";
-    this.spokenSegments = 0;
     this.recentTexts = [];
-    this.pendingPrefix = "";
     this.queue = [];
     this.buffer = "";
     this.speaking = false;
@@ -612,8 +577,8 @@ class TTSPlayer {
     this.current?.pause();
     this.current = null;
     // 播报途中被 stop（关语音/发新消息）时唤醒监听本来会一直保持暂停，
-    // 这里恢复一次；真要继续播的话下一次开播会再pause，不会误唤醒。
-    this.setWakePaused(false);
+    // 清队列等同于上一轮结束：让旧气泡/唤醒拿到收尾通知。
+    this.fireIdle();
   }
 
   private enqueue(text: string, boundary?: SpeechBoundary) {
@@ -623,13 +588,13 @@ class TTSPlayer {
     // 有切分理由就按理由给停顿，没有（收尾的最后一小段）才回头按标点猜
     let pause = boundary ? pauseForBoundary(boundary) : pauseAfterSegment(original);
     // 方言有自己的语速节奏：话密的（东北、上海）停顿收短，话慢的（云南、甘肃）放开一点
-    const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
+    const dialectSpec = dialectOf(this.language);
     // 方言下段间停顿再收一档：合并分段后每段之间仍会换气，1.1 倍会显得拖沓
     if (dialectSpec) pause *= dialectSpec.pause * 0.8;
     let clean = sanitizeSpeechText(parsedMark.plain);
-    // 补一个句末标点：没有收尾标点时 TTS 的语调会"悬着"，听起来就是断在半句上
-    if (clean && !/[。！？!?…]$/.test(clean)) clean += "。";
-    if (!clean || clean.length < 2) return;
+    if (!/[\p{L}\p{N}]/u.test(clean)) return;
+    // 只给无标点的尾句补收尾，已经完整的句子保持原来的气口和标点。
+    if (!hasSentenceEnd(clean)) clean = clean.replace(/[，、；：,;:]+$/u, "") + "。";
     // 「嗯……」被单独拆成一段时，拖音本身已经把时间占住了，再按省略号给 0.4 秒停顿
     // 就成了"嗯——……"，所以这里把停顿收掉，只留一点点换气。
     if (clean.length <= 6 && fillerStretchFor(clean)?.kind === "think") {
@@ -648,7 +613,6 @@ class TTSPlayer {
       context: this.recentTexts.slice(-2),
       marks: parsedMark.marks.length ? parsedMark.marks : undefined,
     };
-    this.spokenSegments++;
     this.recentTexts.push(clean);
     if (this.recentTexts.length > 4) this.recentTexts.shift();
     this.queue.push(item);
@@ -692,12 +656,12 @@ class TTSPlayer {
     const voice = EMOTION_VOICE[emo] ?? EMOTION_VOICE.neutral;
     // 阿里云 CosyVoice 是另一套参数体系，在这里就分叉：火山的 cot 标签 / context_texts /
     // 表现力模型一旦漏到百炼那边，轻则被当噪声、重则整次请求被判参数错。
-    if ((t.provider ?? "volc") === "aliyun") {
-      const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
+    if (this.voice.provider === "aliyun") {
+      const dialectSpec = dialectOf(this.language);
       const tone = cosyTone(emo, this.moodTone.rate, Boolean(t.enhanced), dialectSpec?.rate ?? 1);
       // 方言是用户在设置里选的，不是 AI 演出来的，所以**不受「增强语气」开关限制**：
       // 选四川话就得念成四川话，否则文字是方言、声音是普通话，很出戏。
-      const dialect = ttsDialectInstruction(loadSettings().assistant.outputLanguage ?? "");
+      const dialect = ttsDialectInstruction(this.language);
       if (dialect) {
         tone.instruction = `${dialect}${tone.instruction ?? ""}`;
       } else {
@@ -750,29 +714,29 @@ class TTSPlayer {
       if (typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
         console.debug("[TTS] 送合成：", speakText, tone ?? "(无语气参数)");
       }
-      // 供应商相关参数每句现读：用户在设置里切了供应商，下一句就该走新的，
-      // 不用等重启（火山的 speakerId / 百炼的 voice_id 都塞在同一个字段里）。
-      const ttsCfg = loadSettings().tts;
-      // 现取一次（缓存里没有才发 IPC）：换供应商后自动换成那一家的 Key
-      const voiceKey = (await this.resolveKey()) || this.apiKey;
+      const voice = this.voice;
+      const speaker = this.speakerId;
+      const language = this.language;
+      const ssml = loadSettings().tts.ssmlBreath !== false && !dialectOf(language);
+      const voiceKey = await this.resolveKey();
+      if (gen !== this.generation) return;
       if (!voiceKey) {
         console.warn("[TTS] 没有语音 Key：语音设置里还没填这一家的 Key，这次不合成");
+        if (this.testPlayback) this.testPlayback.error = "请先填写这一家的语音 Key";
         item.ready = true;
         this.pump();
         return;
       }
       const reply = await invoke<string | { audio: string; words?: { text: string; beginMs: number; endMs: number }[] }>("tts_synthesize", {
         apiKey: voiceKey,
-        speaker: this.speakerId,
+        speaker,
         text: speakText,
-        language: this.testPlayback ? "zh-cn" : this.language || undefined,
+        language: language || undefined,
         tone,
-        provider: ttsCfg.provider ?? "volc",
-        endpoint: ttsCfg.aliyunHost ?? "",
-        model: ttsCfg.aliyunModel ?? "",
-        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）。
-        // 方言不用：它句子本来就短，再逐句插 break 就成了"一字一顿"。
-        ssml: ttsCfg.ssmlBreath !== false && !dialectOf(loadSettings().assistant.outputLanguage ?? ""),
+        provider: voice.provider,
+        endpoint: voice.endpoint,
+        model: voice.model,
+        ssml,
       });
       // 兼容两种返回：新的是 { audio, words }，旧的/测试里是纯 base64 字符串
       const base64 = typeof reply === "string" ? reply : (reply?.audio ?? "");

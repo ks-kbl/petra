@@ -117,12 +117,13 @@ import { toast } from "./ui/Toast";
 import { holdWake, releaseWake } from "./audio/wakeGate";
 import { initErrorPopup, showErrorPopup } from "./ui/ErrorPopup";
 import { ttsPlayer } from "./tts/TTSPlayer";
+import { ALIYUN_VOICE_MODELS, DEFAULT_ALIYUN_VOICE_MODEL, projectActiveTtsVoice, readTtsVoiceProfile, ttsProvider, ttsVoiceSlot, voiceIdMatchesSlot, type VoiceProfile, type VoiceProvider } from "./tts/voiceProfiles";
 import { copyText } from "./ui/clipboard";
 import { setVisibleRect, clampIntoRect, fitSizeInRect } from "./ui/visible";
 import { infoPanelPlacement } from "./ui/infoPanelPlacement";
 import { clamp } from "./utils/math";
 import { loadSettings, saveSettings as saveSettingsRaw, composePersona, snapshotPersonaPreset, applyPersonaPreset, type Settings, type AssistantProvider } from "./utils/settings";
-import { OUTPUT_LANGUAGE_OPTIONS, sanitizeOutputLanguage, ttsLanguageOptions } from "./utils/outputLanguage";
+import { OUTPUT_LANGUAGE_OPTIONS, ttsLanguageOptions } from "./utils/outputLanguage";
 import { ACTIVITY_LABEL, nextActivity, type ActivityLevel } from "./utils/settings";
 import { astrobotOn } from "./bridges/astrobot";
 import { openAssistant, repositionAssistantBubbles, showWakeBubble } from "./assistant/AssistantPanel";
@@ -359,15 +360,15 @@ class PIXIApp {
 const app = new PIXIApp();
 let view!: PetView;
 let settings: Settings = loadSettings();
-let ttsApiKey = "";
+
 /**
  * 语音 Key 按供应商分槽：火山和百炼是两家账号，各存各的。
  *
  * 以前只有一个槽：在面板里切到百炼，那一格立刻显示「已配置」（读到的是火山的 Key），
  * 填了百炼的又把火山的冲掉 —— 用户原话「换了模型key没填怎么显示已配置，什么模型就只记住对应的的key」。
  */
-function ttsKeySlot(provider?: string): string {
-  return (provider ?? settings.tts.provider) === "aliyun" ? "aliyun" : "volc";
+function ttsKeySlot(provider?: string): VoiceProvider {
+  return ttsProvider(provider ?? settings.tts.provider);
 }
 /** 读当前（或指定）供应商那一槽的语音 Key；没有就返回空串 */
 async function loadTtsKey(provider?: string): Promise<string> {
@@ -425,13 +426,12 @@ async function cloneVoiceFromDataUrl(dataUrl: string, model: string): Promise<st
     if (st === "OK") break;
     if (/FAIL|ERROR/i.test(st)) break;
   }
-  settings.tts.speakerId = voiceId;
-  rememberSpeakerId(ttsVoiceSlot("aliyun"), voiceId);
+  // 复刻绑定的是发起时的模型；等部署期间可能已切换供应商或模型。
+  settings = loadSettings();
+  (settings.tts.speakerIds ??= {})[ttsVoiceSlot("aliyun", model)] = voiceId;
+  projectActiveTtsVoice(settings);
   saveSettings(settings);
-  ttsApiKey = key;
-  ttsPlayer.setConfig(settings.tts.enabled, key, voiceId, settings.assistant.outputLanguage ?? "");
-  void refreshPanelKeys().catch(() => {});
-  void pushPanelState();
+  syncTtsPlayer();
   return voiceId;
 }
 
@@ -454,67 +454,11 @@ async function cloneVoiceFromFile(file: File, model: string, onStep?: (msg: stri
   return await cloneVoiceFromDataUrl(dataUrl, model);
 }
 
-/**
- * 音色 ID 也按供应商记：火山是 Speaker ID、百炼是 voice_id，两家不通用。
- *
- * 只用一个字段的话，切到百炼填了 voice_id，再切回火山就是"火山念百炼的 ID"——
- * 不出声还查不出原因。所以每次切换都把旧的存进 speakerIds，把新的取出来。
- */
-/**
- * 音色 ID 与语言都按「供应商:模型」分槽。
- *
- * 百炼的音色绑定 target_model（换模型必须换 voice_id），各模型能念的语言也不一样，
- * 所以只按供应商记会串：切到 v3.5-plus 再切回来，音色和语言都不是原来那个了。
- */
-function ttsVoiceSlot(provider?: string, model?: string): string {
-  const p = (provider ?? settings.tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc";
-  if (p !== "aliyun") return "volc";
-  const m = model ?? settings.tts.aliyunModel ?? "cosyvoice-v3.5-flash";
-  return `aliyun:${m || "cosyvoice-v3.5-flash"}`;
+/** 用同一份已投影设置更新朗读，避免新厂商／模型与旧音色混用。Key 由播放器按厂商读取。 */
+function syncTtsPlayer(s = settings, key?: string): void {
+  ttsPlayer.setConfig(s.tts.enabled, key, s.tts.speakerId, s.assistant.outputLanguage, s.tts);
 }
-/** 老存档只有 volc / aliyun 两个键：当成"该供应商默认模型"的槽来读 */
-function slotFallbackKey(slot: string): string {
-  return slot.startsWith("aliyun") ? "aliyun" : "volc";
-}
-function rememberSpeakerId(slot: string, id: string): void {
-  const ids = (settings.tts.speakerIds ??= {});
-  ids[slot] = id;
-}
-/** 明显是另一家的音色 ID（火山是 S_xxx，百炼是 cosyvoice-…）：这种值绝不能拿来用 */
-function looksLikeOtherProviderId(slot: string, id: string): boolean {
-  if (!id) return false;
-  return slot.startsWith("aliyun")
-    ? /^S_[A-Za-z0-9]{6,}$/.test(id)
-    : /^cosyvoice/i.test(id) || /-vd-/.test(id);
-}
-function restoreSpeakerId(slot: string): void {
-  const ids = settings.tts.speakerIds ?? {};
-  const raw = ids[slot] ?? ids[slotFallbackKey(slot)] ?? "";
-  // 历史脏数据（比如换供应商时把百炼的 voice_id 写进了火山槽）自动当空处理，
-  // 宁可让用户重填一次，也不能拿着错的 ID 去请求
-  settings.tts.speakerId = looksLikeOtherProviderId(slot, raw) ? "" : raw;
-}
-function rememberLanguage(slot: string, code: string): void {
-  const langs = (settings.tts.languages ??= {});
-  langs[slot] = code;
-}
-function restoreLanguage(slot: string): void {
-  const langs = settings.tts.languages ?? {};
-  const saved = langs[slot] ?? langs[slotFallbackKey(slot)] ?? "";
-  const provider = slot.startsWith("aliyun") ? "aliyun" : "volc";
-  const model = slot.startsWith("aliyun:") ? slot.slice("aliyun:".length) : "";
-  // 换模型后这个语言可能已经不支持了：降级成「自动」，别带着念不出的值去请求
-  settings.assistant.outputLanguage = sanitizeOutputLanguage(saved, provider, model);
-}
-
-/** 供应商/Key 变了之后统一重推一次播放器配置 + 让面板刷新「已配置」 */
-async function reloadTtsConfig(): Promise<void> {
-  ttsApiKey = await loadTtsKey();
-  ttsPlayer.setConfig(settings.tts.enabled, ttsApiKey, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
-  await refreshPanelKeys().catch(() => {});
-  void pushPanelState();
-}
-void reloadTtsConfig();
+syncTtsPlayer();
 window.addEventListener(RIICHI_SOUND_SETTINGS_EVENT, () => {
   const saved = loadSettings();
   settings.gameSound = saved.gameSound;
@@ -1697,7 +1641,7 @@ async function boot() {
     sayPetLine(text, holdMs);
     if (settings.tts.enabled) {
       try {
-        ttsPlayer.setConfig(true, ttsApiKey, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
+        syncTtsPlayer();
         ttsPlayer.pushDelta(text);
         ttsPlayer.flush();
       } catch (e) {
@@ -3171,7 +3115,8 @@ function keepDialogFullyVisible(
  * 两个供应商按"按钮切换、只显示当前这套字段"来组织：火山的 Key+Speaker ID 和百炼的
  * Key+接口地址+模型+voice_id 完全是两套东西，摊在一个页面里只会让人不知道哪个该填。
  */
-function showTtsDialog(savedKey: string) {
+function showTtsDialog() {
+  const initial = loadSettings();
   document.getElementById("tts-dlg")?.remove();
   const dlg = document.createElement("div");
   dlg.id = "tts-dlg";
@@ -3200,17 +3145,16 @@ function showTtsDialog(savedKey: string) {
   document.body.appendChild(dlg);
   keepDialogFullyVisible(dlg);
 
-  let provider: "volc" | "aliyun" = settings.tts.provider === "aliyun" ? "aliyun" : "volc";
-  // 草稿值：切供应商时来回点不能把已填的内容弄丢，但 Key 只留在内存里
-  // （settings.tts.apiKey 那个字段从来不留明文，Key 一律交给 Rust 存）。
-  // Key 分两份——火山的和百炼的互不覆盖，也别串到对方的输入框里。
-  const draftKeys: Record<string, string> = { volc: "", aliyun: "" };
-  draftKeys[provider] = savedKey;
-  let draftSpeaker = settings.tts.speakerId ?? "";
-  let draftHost = settings.tts.aliyunHost ?? "";
-  let draftModel = settings.tts.aliyunModel || "cosyvoice-v3.5-flash";
-  // 回复语言（也是朗读语言）从「小助手」搬到这儿：一个模型能念哪些语言，列表就只给哪些
-  let draftLang = settings.assistant.outputLanguage ?? "";
+  let provider = ttsProvider(initial.tts.provider);
+  let draftModel = initial.tts.aliyunModel || DEFAULT_ALIYUN_VOICE_MODEL;
+  let draftHost = initial.tts.aliyunHost ?? "";
+  const drafts = new Map<string, Partial<VoiceProfile>>();
+  const activeSlot = () => ttsVoiceSlot(provider, draftModel);
+  let { speakerId: draftSpeaker, language: draftLang } = readTtsVoiceProfile(initial.tts, provider, draftModel);
+  // Key 单独按厂商保存。编辑中切 tab 时不要把草稿写回到另一家的 Key 槽。
+  const draftKeys: Partial<Record<VoiceProvider, string>> = {};
+  const dirtyKeys = new Set<VoiceProvider>();
+  const pendingKeys = new Set<VoiceProvider>();
 
   const fields = dlg.querySelector("#tts-fields") as HTMLElement;
   const tabVolc = dlg.querySelector("#tts-p-volc") as HTMLButtonElement;
@@ -3246,33 +3190,53 @@ function showTtsDialog(savedKey: string) {
     `;
   };
 
+  const bindKey = () => {
+    const target = provider;
+    const input = fields.querySelector("#tts-k") as HTMLInputElement;
+    input.value = draftKeys[target] ?? "";
+    input.oninput = () => {
+      draftKeys[target] = input.value.trim();
+      dirtyKeys.add(target);
+    };
+    if (draftKeys[target] !== undefined || pendingKeys.has(target)) return;
+    pendingKeys.add(target);
+    void loadTtsKey(target).then((key) => {
+      pendingKeys.delete(target);
+      if (dirtyKeys.has(target)) return;
+      draftKeys[target] = key;
+      if (dlg.isConnected && provider === target) {
+        const live = fields.querySelector("#tts-k") as HTMLInputElement | null;
+        if (live) live.value = key;
+      }
+    });
+  };
+
   const renderFields = () => {
     if (provider === "volc") {
       fields.innerHTML = `
         <div style="${labelStyle}">API Key（火山引擎）</div>
-        <input id="tts-k" type="password" value="${esc(draftKeys[provider] ?? "")}" style="${inputStyle}">
+        <input id="tts-k" type="password"  style="${inputStyle}">
         <div style="${labelStyle}">音色 ID（Speaker ID）</div>
         <input id="tts-s" type="text" value="${esc(draftSpeaker)}" style="${inputStyle}">
         ${langSelectHtml()}
         <div style="color:#888;font-size:11.5px;line-height:1.55;">音色要在火山控制台「声音复刻」里建好再粘过来；留空不会出声。</div>
       `;
+      bindKey();
       return;
     }
     const opt = (v: string, label: string) =>
       `<option value="${v}"${draftModel === v ? " selected" : ""}>${label}</option>`;
     fields.innerHTML = `
       <div style="${labelStyle}">API Key（阿里云百炼）</div>
-      <input id="tts-k" type="password" placeholder="sk-..." value="${esc(draftKeys[provider] ?? "")}" style="${inputStyle}">
+      <input id="tts-k" type="password" placeholder="sk-..."  style="${inputStyle}">
       <div style="${labelStyle}">接口地址（百炼控制台的 API Host）</div>
       <input id="tts-host" type="text" placeholder="https://xxx.cn-beijing.maas.aliyuncs.com" value="${esc(draftHost)}" style="${inputStyle}">
       <div style="${labelStyle}">模型</div>
       <select id="tts-model" style="${inputStyle}">
-        ${opt("cosyvoice-v3.5-flash", "cosyvoice-v3.5-flash（推荐）")}
-        ${opt("cosyvoice-v3.5-plus", "cosyvoice-v3.5-plus（更细腻，价高一倍）")}
-        ${opt("cosyvoice-v3-flash", "cosyvoice-v3-flash（有系统音色）")}
+        ${ALIYUN_VOICE_MODELS.map(([model, label]) => opt(model, label)).join("")}
       </select>
       <div style="${labelStyle}">音色 ID（voice_id）</div>
-      <input id="tts-s" type="text" placeholder="cosyvoice-v3.5-flash-xxxx" value="${esc(draftSpeaker)}" style="${inputStyle}">
+      <input id="tts-s" type="text" placeholder="${esc(draftModel)}-…" value="${esc(draftSpeaker)}" style="${inputStyle}">
       <input id="tts-file" type="file" accept="audio/*,.wav,.mp3,.m4a" style="display:none">
       <button id="tts-clone" style="width:100%;padding:8px;border-radius:6px;border:1px dashed #5a9;background:transparent;color:#8fd;cursor:pointer;margin-bottom:12px;">没有音色？上传一段音频，自动复刻一个</button>
       ${langSelectHtml()}
@@ -3281,7 +3245,8 @@ function showTtsDialog(savedKey: string) {
         （传一段 10~20 秒录音，创建免费）；它只认创建时绑定的模型，换模型要重做一个。
       </div>
     `;
-    // 上传音频 → 复刻音色：成功后 voice_id 直接回填到上面那格
+    bindKey();
+    // 上传音频 → 复刻音色：只回填发起时的槽。
     const cloneBtn = fields.querySelector("#tts-clone") as HTMLButtonElement | null;
     const cloneFile = fields.querySelector("#tts-file") as HTMLInputElement | null;
     if (cloneBtn && cloneFile) {
@@ -3292,10 +3257,20 @@ function showTtsDialog(savedKey: string) {
         const label = cloneBtn.textContent;
         cloneBtn.disabled = true;
         try {
-          const id = await cloneVoiceFromFile(f, draftModel, (msg) => { cloneBtn.textContent = msg; });
-          draftSpeaker = id;
-          toast(`音色已创建，voice_id 已填好：${id.slice(0, 24)}…`, "info");
-          renderFields();
+          const model = draftModel;
+          const slot = ttsVoiceSlot("aliyun", model);
+          const id = await cloneVoiceFromFile(f, model, (msg) => { cloneBtn.textContent = msg; });
+          if (!dlg.isConnected) return;
+          drafts.set(slot, { ...drafts.get(slot), speakerId: id });
+          if (activeSlot() === slot) {
+            const input = fields.querySelector("#tts-s") as HTMLInputElement | null;
+            if (input) input.value = id;
+            draftSpeaker = id;
+          }
+          toast(`音色已保存到 ${model}`, "info");
+          cloneFile.value = "";
+          cloneBtn.disabled = false;
+          cloneBtn.textContent = label;
         } catch (e) {
           toast(`复刻失败：${e instanceof Error ? e.message : String(e)}`, "warn");
           cloneBtn.disabled = false;
@@ -3303,120 +3278,80 @@ function showTtsDialog(savedKey: string) {
         }
       };
     }
-    // 换模型 → 能念的语言跟着换，所以整屏重画（先把当前填的收进草稿，别丢）
-    const modelSel = fields.querySelector("#tts-model") as HTMLSelectElement | null;
-    if (modelSel) {
-      modelSel.onchange = () => {
-        absorb();
-        // 换模型 = 换槽：音色 ID 和语言都取那个模型自己记住的（百炼音色绑定 target_model）
-        const prevSlot = ttsVoiceSlot(provider, draftModel);
-        draftModel = modelSel.value;
-        const nextSlot = ttsVoiceSlot(provider, draftModel);
-        if (prevSlot !== nextSlot) {
-          const ids = settings.tts.speakerIds ?? {};
-          const langs = settings.tts.languages ?? {};
-          draftSpeaker = ids[nextSlot] ?? "";
-          draftLang = langs[nextSlot] ?? "";
-        }
-        const losing = !ttsLanguageOptions(provider, modelSel.value).some(([code]) => code === draftLang);
-        if (losing && draftLang) {
-          toast("这个模型不支持刚才选的语言，已改成「自动」", "info");
-          draftLang = "";
-        }
-        renderFields();
-      };
-    }
+    const modelSel = fields.querySelector("#tts-model") as HTMLSelectElement;
+    modelSel.onchange = () => pickVoice(provider, modelSel.value);
   };
 
-  /** 把当前这一屏填的内容收进草稿（切供应商 / 保存前都要先收一次） */
+  /** 下拉框已经变了，但输入仍属于旧槽；用当前草稿的 provider/model 收取，不从 DOM 重读模型。 */
   const absorb = () => {
-    const k = dlg.querySelector("#tts-k") as HTMLInputElement | null;
-    if (k) draftKeys[provider] = k.value.trim();
-    const s = dlg.querySelector("#tts-s") as HTMLInputElement | null;
-    if (s) draftSpeaker = s.value.trim();
-    const h = dlg.querySelector("#tts-host") as HTMLInputElement | null;
-    if (h) draftHost = h.value.trim();
-    const m = dlg.querySelector("#tts-model") as HTMLSelectElement | null;
-    if (m) draftModel = m.value;
-    const lang = dlg.querySelector("#tts-lang") as HTMLSelectElement | null;
-    if (lang) draftLang = lang.value;
+    const idInput = dlg.querySelector("#tts-s") as HTMLInputElement;
+    const langInput = dlg.querySelector("#tts-lang") as HTMLSelectElement;
+    const host = dlg.querySelector("#tts-host") as HTMLInputElement | null;
+    const slot = activeSlot();
+    const edit = { ...drafts.get(slot) };
+    if (idInput.value.trim() !== draftSpeaker) edit.speakerId = idInput.value.trim();
+    if (langInput.value !== draftLang) edit.language = langInput.value;
+    if (Object.keys(edit).length) drafts.set(slot, edit);
+    if (host) draftHost = host.value.trim();
   };
 
-  const pick = (next: "volc" | "aliyun") => {
-    if (next === provider) return;
+  const pickVoice = (next: VoiceProvider, model = draftModel) => {
     absorb();
-    // 换供应商 = 换槽：音色 ID 和语言都必须换成那一家自己记住的。
-    // 以前这里只换了 provider，草稿里的音色 ID 还是上一家的，保存时就把百炼的
-    // voice_id 写进了火山槽（截图里"火山引擎"下面挂着一串 cosyvoice-… 就是这么来的）。
-    const prevSlot = ttsVoiceSlot(provider, draftModel);
     provider = next;
-    const nextSlot = ttsVoiceSlot(provider, draftModel);
-    const ids = settings.tts.speakerIds ?? {};
-    const langs = settings.tts.languages ?? {};
-    draftSpeaker = ids[nextSlot] ?? "";
-    draftLang = langs[nextSlot] ?? "";
+    draftModel = model;
+    ({ speakerId: draftSpeaker, language: draftLang } = {
+      ...readTtsVoiceProfile(loadSettings().tts, provider, draftModel), ...drafts.get(activeSlot()),
+    });
     paintTabs();
     renderFields();
-    // 另一家的 Key 还没读过：现在去取（火山/百炼各存各的，不能互相顶替）
-    if (!draftKeys[provider]) {
-      const target = provider;
-      void loadTtsKey(target).then((k) => {
-        if (!draftKeys[target]) draftKeys[target] = k;
-        if (provider === target) renderFields();
-      });
-    }
   };
 
   paintTabs();
   renderFields();
-  tabVolc.onclick = () => pick("volc");
-  tabAli.onclick = () => pick("aliyun");
+  tabVolc.onclick = () => pickVoice("volc");
+  tabAli.onclick = () => pickVoice("aliyun");
 
   const close = () => { dlg.remove(); };
   (dlg.querySelector("#tts-c") as HTMLElement).onclick = close;
-  (dlg.querySelector("#tts-ok") as HTMLElement).onclick = async () => {
+  const ok = dlg.querySelector("#tts-ok") as HTMLButtonElement;
+  ok.onclick = async () => {
     absorb();
-    // 百炼这三项缺一个都必定不出声，保存时就点出来，别等用户去听"没声音"再猜
-    if (provider === "aliyun") {
-      const missing: string[] = [];
-      if (!(draftKeys[provider] ?? "")) missing.push("API Key");
-      if (!draftHost) missing.push("接口地址");
-      if (!draftSpeaker) missing.push("音色 ID");
-      if (missing.length) {
-        toast(`阿里云 CosyVoice 还差：${missing.join("、")}`, "warn");
+    for (const [slot, profile] of drafts) {
+      if (profile.speakerId !== undefined && !voiceIdMatchesSlot(slot, profile.speakerId)) {
+        toast(`音色 ID 不属于 ${slot === "volc" ? "火山引擎" : slot.slice(7)}，请填对应的音色 ID`, "warn");
         return;
       }
     }
-    // 音色 ID 与语言都按「供应商:模型」分槽：先存旧槽，再切到新槽
-    const prevSlot = ttsVoiceSlot(settings.tts.provider, settings.tts.aliyunModel);
-    const nextSlot = ttsVoiceSlot(provider, draftModel);
-    if (prevSlot !== nextSlot) {
-      rememberSpeakerId(prevSlot, settings.tts.speakerId ?? "");
-      rememberLanguage(prevSlot, settings.assistant.outputLanguage ?? "");
+    const selectedProvider = provider;
+    const selectedModel = draftModel;
+    const host = draftHost;
+    const edits = [...drafts];
+    const keyEdits = new Map([...dirtyKeys].map(target => [target, draftKeys[target] ?? ""]));
+    ok.disabled = true;
+    try {
+      for (const [target, apiKey] of keyEdits) {
+        await invoke("set_tts_key", { apiKey, provider: target });
+      }
+    } catch (e) {
+      toast(`语音 Key 未保存：${String(e)}`, "warn");
+      ok.disabled = false;
+      return;
     }
-    settings.tts.provider = provider;
-    if (provider === "aliyun") settings.tts.aliyunModel = draftModel;
-    settings.tts.speakerId = draftSpeaker;
-    rememberSpeakerId(nextSlot, draftSpeaker);
-    if (prevSlot !== nextSlot) restoreLanguage(nextSlot);
-    if (provider === "aliyun") {
-      settings.tts.aliyunHost = draftHost;
-      settings.tts.aliyunModel = draftModel;
+    if (!dlg.isConnected) return;
+    settings = loadSettings();
+    settings.tts.provider = selectedProvider;
+    if (selectedProvider === "aliyun") settings.tts.aliyunModel = selectedModel;
+    if (host !== (initial.tts.aliyunHost ?? "")) settings.tts.aliyunHost = host;
+    for (const [slot, profile] of edits) {
+      if (profile.speakerId !== undefined) (settings.tts.speakerIds ??= {})[slot] = profile.speakerId;
+      if (profile.language !== undefined) (settings.tts.languages ??= {})[slot] = profile.language;
     }
-    // 语言只有一份（assistant.outputLanguage）：所有产出文字的出口都读它，
-    // 这样"选方言"才能同时管到回复口吻和朗读口音，不用两处各改一遍。
-    settings.assistant.outputLanguage = sanitizeOutputLanguage(draftLang, provider, draftModel);
-    rememberLanguage(ttsVoiceSlot(provider, draftModel), settings.assistant.outputLanguage);
-    // 只写当前供应商那一槽，另一家的 Key 原样保留
-    await invoke("set_tts_key", { apiKey: draftKeys[provider] ?? "", provider: ttsKeySlot(provider) }).catch(() => {});
+    projectActiveTtsVoice(settings);
     saveSettings(settings);
-    ttsApiKey = draftKeys[provider] ?? "";
-    ttsPlayer.setConfig(settings.tts.enabled, ttsApiKey, draftSpeaker, settings.assistant.outputLanguage ?? "");
+    syncTtsPlayer(settings, keyEdits.get(selectedProvider));
     close();
     toast(
-      provider === "aliyun"
-        ? "已切到阿里云 CosyVoice，点「测试语音」听一下"
-        : "语音设置已保存",
+      settings.tts.speakerId ? "语音设置已保存，可点「测试语音」试听" : "已切换语音设置，当前尚未填写音色 ID",
     );
   };
 }
@@ -3817,17 +3752,14 @@ function buildMenu(engine: BehaviorEngine, opts?: { ignoreIdle?: boolean }): Men
       onPick: () => {
         settings.tts.enabled = !settings.tts.enabled;
         saveSettings(settings);
-        ttsPlayer.setConfig(settings.tts.enabled, ttsApiKey, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
+        syncTtsPlayer();
         toast(settings.tts.enabled ? "语音输出已开启" : "语音输出已关闭");
       },
     },
     {
       id: "tts-config",
       label: "语音设置",
-      onPick: async () => {
-        // 只取当前供应商那一槽的 Key（另一家的不往这个弹窗里带）
-        showTtsDialog(await loadTtsKey());
-      },
+      onPick: () => showTtsDialog(),
     },
     {
       id: "wake-test",
@@ -3861,8 +3793,9 @@ function buildMenu(engine: BehaviorEngine, opts?: { ignoreIdle?: boolean }): Men
           return;
         }
         const lang = settings.assistant.outputLanguage ?? "";
-        ttsPlayer.setConfig(true, ttsApiKey, settings.tts.speakerId, lang);
+        syncTtsPlayer();
         const testText: Record<string, string> = {
+          "zh-yue": "唔該你幫我睇一睇，頭先嗰段話我想由頭到尾連住講晒，唔使趕住開聲，等我講完一句，你先聽得清楚我想講啲乜。",
           en: "Hello, voice test successful.",
           ja: "こんにちは、音声テスト成功しました。",
           ko: "안녕하세요, 음성 테스트 성공했습니다.",
@@ -4169,7 +4102,7 @@ function readGenImages(): { path: string; prompt: string; model: string; ts: num
 }
 /** 模型列表的一句话说明（站点返回多少、过滤掉多少），面板上显示，解释"为什么只有这么几个" */
 let panelModelNote = "";
-let panelKeys = { assistant: false, tts: false, asr: false, image: false };
+let panelKeys = { assistant: false, "tts-volc": false, "tts-aliyun": false, asr: false, image: false };
 /** 面板上直接显示出来的 Key 明文（用户明确要求「不怕泄露，贴在控制台上」） */
 /**
  * 面板上「可以直接看到明文」的 Key —— **只有 ASR**（用户自己贴过、且要求贴出来）。
@@ -4191,13 +4124,14 @@ async function refreshPanelKeys(): Promise<void> {
   const imgScope = isImageConfigured(settings.assistant.image)
     ? currentImageKeyScope(settings.assistant.image)
     : "";
-  const [a, t, r, i] = await Promise.all([
+  const [a, volc, aliyun, r, i] = await Promise.all([
     getApiKey(),
-    loadTtsKey(),
+    loadTtsKey("volc"),
+    loadTtsKey("aliyun"),
     invoke<boolean>("asr_key_ready").catch(() => false),
     imgScope ? getApiKey(imgScope).catch(() => "") : Promise.resolve(""),
   ]);
-  panelKeys = { assistant: !!a, tts: !!t, asr: !!r, image: !!i };
+  panelKeys = { assistant: !!a, "tts-volc": !!volc, "tts-aliyun": !!aliyun, asr: !!r, image: !!i };
   // 只拿掩码：Key 明文不再进前端内存（以前面板能明文显示，内置 Key 被复制外传过）
   const asrInfo = await invoke<{ masked: string; builtin: boolean; ready: boolean }>("asr_key_info").catch(() => null);
   panelKeyValues = { asr: asrInfo?.masked ?? "", asrBuiltin: !!asrInfo?.builtin };
@@ -4317,6 +4251,7 @@ function buildPanelMeta() {
     languages: OUTPUT_LANGUAGE_OPTIONS,
     // 语音语言按「供应商 + 模型」分别给面板：火山一套，百炼每个模型一套
     // （面板里换模型会就地重画，列表跟着变，不会让人选到念不出来的语言）
+    voiceModels: ALIYUN_VOICE_MODELS,
     voiceLanguages: {
       volc: ttsLanguageOptions("volc", ""),
       "cosyvoice-v3.5-flash": ttsLanguageOptions("aliyun", "cosyvoice-v3.5-flash"),
@@ -4447,14 +4382,10 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   // 生图供应商的旧值要单独按字符串记下来：settings.assistant.image 是对象引用，
   // deepAssign 会就地改它，浅拷贝读到的是"已经改完"的新值（踩过：换供应商检测不生效）。
   const prevImageProvider = settings.assistant.image?.provider ?? "";
-  // 换语音供应商时要把"上一家的音色 ID"先记下来（deepAssign 之后就读不到了）。
-  // 用可选链：单测里的 settings 可能根本没有 tts 这一组。
-  const prevTtsProvider: string | null = patch?.tts ? (settings.tts?.provider ?? "volc") : null;
-  const prevTtsModel = settings.tts?.aliyunModel ?? "";
-  const prevTtsSpeaker = settings.tts?.speakerId ?? "";
-  const prevTtsLanguage = settings.assistant?.outputLanguage ?? "";
   const { boundsPadding, ...otherPatch } = patch;
   deepAssign(settings as unknown as Record<string, unknown>, otherPatch);
+  // 面板只写已明确归属的分槽数据，不接收共享音色/语言字段作为编辑结果。
+  if (changed.has("tts")) projectActiveTtsVoice(settings);
   if (boundsPadding && typeof boundsPadding === "object") {
     setCurrentBoundsPadding({ ...currentBoundsPadding(), ...boundsPadding });
   }
@@ -4481,6 +4412,7 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   // 留一条日志：面板改了什么一眼能在 lasted.log 里查到（用户报「面板改了没反应」时靠它定位）
   void invoke("debug_mark", { msg: `[panel] 应用补丁：${[...changed].join(", ")}` }).catch(() => {});
   saveSettingsRaw(settings); // 只落盘；末尾统一回推一次，别在这里触发防抖循环
+  if (changed.has("tts")) syncTtsPlayer();
   // 面板改了「输入框空闲收起」→ 落盘之后按新值重新计时（必须在 save 之后，否则读到旧值）
   if (assistantPatch && "inputIdleHideSec" in assistantPatch) rearmIdleTimer();
   // record=true：控制面板拖大小也要按模型记下来，否则切走再切回就被重置成 100%
@@ -4518,36 +4450,6 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
     void invoke("set_mic_permission", { allow })
       .then((msg) => toast(`麦克风${allow ? "已开启" : "已关闭"}（${msg}）`))
       .catch(() => {});
-  }
-  // 面板里改了「回复与朗读语言」只动 assistant，不动 tts —— 但朗读要跟着换语言，
-  // 所以这两组任一变了都得把配置推给播放器（否则文字换了语言、声音还是旧的）。
-  if (changed.has("tts") || changed.has("assistant")) {
-    // 单测会把这段函数抠出来跑，播放器不一定被 stub 上 —— 用 typeof 守一下（裸标识符加 ?. 仍会 ReferenceError）
-    if (typeof ttsPlayer !== "undefined") {
-      ttsPlayer.setConfig(settings.tts.enabled, ttsApiKey, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
-    }
-  }
-  // 换了语音供应商就得换一套 Key（火山/百炼各存各的）；顺手让面板的「已配置」跟着变。
-  // 单测跑这段函数时没有播放器和 Key 缓存，用 typeof 守住（绝不写裸调用）。
-  if (changed.has("tts") && typeof reloadTtsConfig === "function") {
-    const nextProv = settings.tts?.provider ?? "volc";
-    const prevSlot = ttsVoiceSlot(prevTtsProvider ?? "volc", prevTtsModel);
-    const nextSlot = ttsVoiceSlot(nextProv, settings.tts?.aliyunModel ?? "");
-    if (typeof rememberSpeakerId === "function" && prevSlot !== nextSlot) {
-      // 换供应商或换模型都算换槽：旧槽的音色与语言先存下来，再取新槽的
-      rememberSpeakerId(prevSlot, prevTtsSpeaker);
-      rememberLanguage(prevSlot, prevTtsLanguage);
-      restoreSpeakerId(nextSlot);
-      restoreLanguage(nextSlot);
-      saveSettingsRaw(settings);
-    } else if (typeof rememberSpeakerId === "function" && Object.prototype.hasOwnProperty.call(patch?.tts ?? {}, "speakerId")) {
-      // 同一槽里改了音色 ID：记进当前槽
-      rememberSpeakerId(nextSlot, settings.tts?.speakerId ?? "");
-    }
-    if (typeof rememberLanguage === "function" && settings.assistant && Object.prototype.hasOwnProperty.call(patch?.assistant ?? {}, "outputLanguage")) {
-      rememberLanguage(nextSlot, settings.assistant.outputLanguage ?? "");
-    }
-    void reloadTtsConfig();
   }
   if (changed.has("assistant")) clearApiKeyCache();
   // 生图接入：换供应商就等于换了一个账号/端点 —— 模型名和已拉的清单都不能沿用，
@@ -4682,9 +4584,11 @@ async function handlePanelKeyAction(kind: string, payload: unknown): Promise<voi
       toast(value ? "小助手 API Key 已保存" : "已清空小助手 API Key");
     } else if (kind === "tts") {
       // 存进"当前供应商"那一槽：切到百炼填的 Key 只属于百炼，不会覆盖火山的
-      await invoke("set_tts_key", { apiKey: value, provider: ttsKeySlot() });
-      ttsApiKey = value;
-      ttsPlayer.setConfig(settings.tts.enabled, value, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
+      const target = (payload as { provider?: unknown })?.provider;
+      const provider = target === "volc" || target === "aliyun" ? target : ttsKeySlot();
+      await invoke("set_tts_key", { apiKey: value, provider });
+      settings = loadSettings();
+      if (ttsKeySlot() === provider) syncTtsPlayer(settings, value);
       await refreshPanelKeys().catch(() => {});
       toast(value ? "语音朗读 Key 已保存" : "已清空朗读 Key");
     } else if (kind === "asr") {
@@ -4924,10 +4828,17 @@ async function handlePanelDataAction(kind: string, payload: unknown): Promise<vo
         const speaker = String(settings.tts.speakerId ?? "").trim();
         if (!speaker) { report("error", "请先填写音色 ID"); return; }
         report("playing", "正在合成并播放试听…");
-        const key = await loadTtsKey();
+        const voiceSettings = settings;
+        const provider = ttsKeySlot(voiceSettings.tts.provider);
+        const key = await loadTtsKey(provider);
         if (panelTtsProbe?.id !== id) return;
+        const latest = loadSettings();
+        if (!latest.tts.enabled || ttsVoiceSlot(latest.tts.provider, latest.tts.aliyunModel) !== ttsVoiceSlot(provider, voiceSettings.tts.aliyunModel) || latest.tts.speakerId !== speaker) {
+          report("error", "语音设置已切换，请重新试听");
+          return;
+        }
         if (!key) { report("error", "未找到语音朗读 Key，请先填写"); return; }
-        ttsPlayer.setConfig(true, key, speaker, settings.assistant.outputLanguage ?? "");
+        syncTtsPlayer(latest, key);
         ttsPlayer.setMoodTone({ rate: 0, tilt: 0, volume: 1 });
         ttsPlayer.speakTest(text, { prosody: p.prosody !== false, finish: error => {
           if (panelTtsProbe?.id === id) report(error ? "error" : "done", error ?? "试听播放结束");
@@ -7090,7 +7001,7 @@ async function toggleAssistantSettings() {
       } catch (e) {
         toast(`API Key 保存失败：${e}`, "warn");
       }
-      ttsPlayer.setConfig(settings.tts.enabled, ttsApiKey, settings.tts.speakerId, settings.assistant.outputLanguage ?? "");
+      syncTtsPlayer();
       // 关面板前把 Key 恢复隐藏：不留明文在 DOM 里
       maskAssistantKey();
       host.classList.add("hidden");
