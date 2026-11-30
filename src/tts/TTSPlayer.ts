@@ -536,7 +536,11 @@ class TTSPlayer {
     // 否则模型给了短句、播放器又拼回长段，听起来还是一口气念完。
     const limits = speechLimits(this.spokenSegments);
     if (dialectOf(loadSettings().assistant.outputLanguage ?? "")) {
-      // 90 而不是 60：切得越碎，段与段之间的"人工接缝"越多，听着就一顿一顿；\n      // 短句的感觉交给提示词，播放器这边只做"别拼成一整段"的兜底。\n      limits.maxChars = Math.min(limits.maxChars ?? 140, 90);
+      // 方言最容易"一字一顿"，根因是**每句话都单独合成**：方言的句子本来就短，
+      // 一句一请求 = 每句都有完整开头收尾语调 + 段间停顿，听着就是一个字一个字蹦。
+      // 所以把短句攒起来合并成一段再合成（首段仍保持短，保证第一声出得快）。
+      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
+      if (this.spokenSegments > 0) limits.minChars = Math.max(limits.minChars ?? 0, 60);
     }
     while ((seg = takeSpeechSegment(this.buffer, limits))) {
       this.buffer = seg.rest;
@@ -604,7 +608,8 @@ class TTSPlayer {
     let pause = boundary ? pauseForBoundary(boundary) : pauseAfterSegment(original);
     // 方言有自己的语速节奏：话密的（东北、上海）停顿收短，话慢的（云南、甘肃）放开一点
     const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
-    if (dialectSpec) pause *= dialectSpec.pause;
+    // 方言下段间停顿再收一档：合并分段后每段之间仍会换气，1.1 倍会显得拖沓
+    if (dialectSpec) pause *= dialectSpec.pause * 0.8;
     let clean = sanitizeSpeechText(parsedMark.plain);
     // 补一个句末标点：没有收尾标点时 TTS 的语调会"悬着"，听起来就是断在半句上
     if (clean && !/[。！？!?…]$/.test(clean)) clean += "。";
@@ -743,8 +748,9 @@ class TTSPlayer {
         provider: ttsCfg.provider ?? "volc",
         endpoint: ttsCfg.aliyunHost ?? "",
         model: ttsCfg.aliyunModel ?? "",
-        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）
-        ssml: ttsCfg.ssmlBreath !== false,
+        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）。
+        // 方言不用：它句子本来就短，再逐句插 break 就成了"一字一顿"。
+        ssml: ttsCfg.ssmlBreath !== false && !dialectOf(loadSettings().assistant.outputLanguage ?? ""),
       });
       // 兼容两种返回：新的是 { audio, words }，旧的/测试里是纯 base64 字符串
       const base64 = typeof reply === "string" ? reply : (reply?.audio ?? "");

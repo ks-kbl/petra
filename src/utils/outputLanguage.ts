@@ -149,7 +149,8 @@ export function sanitizeOutputLanguage(code: string, provider: string, model: st
 export function ttsDialectInstruction(code: string): string {
   const d = dialectOf(code);
   if (!d) return "";
-  return `请用${d.name}说，口语一点，句子短，语气${d.tone.split("、")[0]}。`;
+  // 别写"句子短"：那是让模型一字一顿的直接原因。要的是"连贯、别念稿"。
+  return `请用${d.name}说，像平常聊天那样口语、连贯自然，别一字一顿，语气${d.tone.split("、")[0]}。`;
 }
 
 /**

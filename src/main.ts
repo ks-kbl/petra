@@ -480,9 +480,19 @@ function rememberSpeakerId(slot: string, id: string): void {
   const ids = (settings.tts.speakerIds ??= {});
   ids[slot] = id;
 }
+/** 明显是另一家的音色 ID（火山是 S_xxx，百炼是 cosyvoice-…）：这种值绝不能拿来用 */
+function looksLikeOtherProviderId(slot: string, id: string): boolean {
+  if (!id) return false;
+  return slot.startsWith("aliyun")
+    ? /^S_[A-Za-z0-9]{6,}$/.test(id)
+    : /^cosyvoice/i.test(id) || /-vd-/.test(id);
+}
 function restoreSpeakerId(slot: string): void {
   const ids = settings.tts.speakerIds ?? {};
-  settings.tts.speakerId = ids[slot] ?? ids[slotFallbackKey(slot)] ?? "";
+  const raw = ids[slot] ?? ids[slotFallbackKey(slot)] ?? "";
+  // 历史脏数据（比如换供应商时把百炼的 voice_id 写进了火山槽）自动当空处理，
+  // 宁可让用户重填一次，也不能拿着错的 ID 去请求
+  settings.tts.speakerId = looksLikeOtherProviderId(slot, raw) ? "" : raw;
 }
 function rememberLanguage(slot: string, code: string): void {
   const langs = (settings.tts.languages ??= {});
@@ -3335,7 +3345,16 @@ function showTtsDialog(savedKey: string) {
   const pick = (next: "volc" | "aliyun") => {
     if (next === provider) return;
     absorb();
+    // 换供应商 = 换槽：音色 ID 和语言都必须换成那一家自己记住的。
+    // 以前这里只换了 provider，草稿里的音色 ID 还是上一家的，保存时就把百炼的
+    // voice_id 写进了火山槽（截图里"火山引擎"下面挂着一串 cosyvoice-… 就是这么来的）。
+    const prevSlot = ttsVoiceSlot(provider, draftModel);
     provider = next;
+    const nextSlot = ttsVoiceSlot(provider, draftModel);
+    const ids = settings.tts.speakerIds ?? {};
+    const langs = settings.tts.languages ?? {};
+    draftSpeaker = ids[nextSlot] ?? "";
+    draftLang = langs[nextSlot] ?? "";
     paintTabs();
     renderFields();
     // 另一家的 Key 还没读过：现在去取（火山/百炼各存各的，不能互相顶替）
