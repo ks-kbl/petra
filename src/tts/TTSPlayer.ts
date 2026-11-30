@@ -224,6 +224,15 @@ export function cosyTone(
   return tone;
 }
 
+/**
+ * 所有音色都带上的"别念稿"要求。
+ *
+ * 这条跟情绪无关，所以不受「增强语气」开关控制：它管的是最基础的听感——
+ * 一句一句往外蹦、每句都重新起调，听起来就像机器念字。官方 instruction 上限
+ * 100 字符（汉字算 2），这句 ~20 字，和情绪口令合起来仍在限内。
+ */
+const FLUENCY_INSTRUCTION = "像平常聊天那样连贯自然，别一字一顿。";
+
 /** CoT 语音标签里用的短标签（太长会把单句撑过 64 字限制） */
 const EMOTION_TAG_TEXT: Record<string, string> = {
   happy: "开心",
@@ -535,8 +544,19 @@ class TTSPlayer {
     // 方言说得更碎：把每段的字数上限压下来，让"一句一个意思"真的落到分段上，
     // 否则模型给了短句、播放器又拼回长段，听起来还是一口气念完。
     const limits = speechLimits(this.spokenSegments);
+    const ttsSettings = loadSettings().tts;
+    // 百炼这边"一句一请求"最明显（用户反馈粤语尤其一字一顿）：把短句攒到 40 字再合成，
+    // 接缝少一半；火山那条路保持原样，免得动到已经调好的节奏。
+    if (this.spokenSegments > 0 && (ttsSettings.provider ?? "volc") === "aliyun") {
+      limits.minChars = Math.max(limits.minChars ?? 0, 40);
+      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
+    }
     if (dialectOf(loadSettings().assistant.outputLanguage ?? "")) {
-      // 90 而不是 60：切得越碎，段与段之间的"人工接缝"越多，听着就一顿一顿；\n      // 短句的感觉交给提示词，播放器这边只做"别拼成一整段"的兜底。\n      limits.maxChars = Math.min(limits.maxChars ?? 140, 90);
+      // 方言最容易"一字一顿"，根因是**每句话都单独合成**：方言的句子本来就短，
+      // 一句一请求 = 每句都有完整开头收尾语调 + 段间停顿，听着就是一个字一个字蹦。
+      // 所以把短句攒起来合并成一段再合成（首段仍保持短，保证第一声出得快）。
+      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
+      if (this.spokenSegments > 0) limits.minChars = Math.max(limits.minChars ?? 0, 60);
     }
     while ((seg = takeSpeechSegment(this.buffer, limits))) {
       this.buffer = seg.rest;
@@ -604,7 +624,8 @@ class TTSPlayer {
     let pause = boundary ? pauseForBoundary(boundary) : pauseAfterSegment(original);
     // 方言有自己的语速节奏：话密的（东北、上海）停顿收短，话慢的（云南、甘肃）放开一点
     const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
-    if (dialectSpec) pause *= dialectSpec.pause;
+    // 方言下段间停顿再收一档：合并分段后每段之间仍会换气，1.1 倍会显得拖沓
+    if (dialectSpec) pause *= dialectSpec.pause * 0.8;
     let clean = sanitizeSpeechText(parsedMark.plain);
     // 补一个句末标点：没有收尾标点时 TTS 的语调会"悬着"，听起来就是断在半句上
     if (clean && !/[。！？!?…]$/.test(clean)) clean += "。";
@@ -677,7 +698,13 @@ class TTSPlayer {
       // 方言是用户在设置里选的，不是 AI 演出来的，所以**不受「增强语气」开关限制**：
       // 选四川话就得念成四川话，否则文字是方言、声音是普通话，很出戏。
       const dialect = ttsDialectInstruction(loadSettings().assistant.outputLanguage ?? "");
-      if (dialect) tone.instruction = `${dialect}${tone.instruction ?? ""}`;
+      if (dialect) {
+        tone.instruction = `${dialect}${tone.instruction ?? ""}`;
+      } else {
+        // 不是方言也要"连贯"：用户反馈"所有音色都要流畅，不是只有粤语"。
+        // 这句跟情绪无关（增强语气关着也发），因为它管的是"别一字一顿"这个基本听感。
+        tone.instruction = `${FLUENCY_INSTRUCTION}${tone.instruction ?? ""}`;
+      }
       return { text, tone };
     }
     // 语速/音调这两项**和"增强语气"开关无关**：它们是 audio_params 里的标准字段，
@@ -743,8 +770,9 @@ class TTSPlayer {
         provider: ttsCfg.provider ?? "volc",
         endpoint: ttsCfg.aliyunHost ?? "",
         model: ttsCfg.aliyunModel ?? "",
-        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）
-        ssml: ttsCfg.ssmlBreath !== false,
+        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）。
+        // 方言不用：它句子本来就短，再逐句插 break 就成了"一字一顿"。
+        ssml: ttsCfg.ssmlBreath !== false && !dialectOf(loadSettings().assistant.outputLanguage ?? ""),
       });
       // 兼容两种返回：新的是 { audio, words }，旧的/测试里是纯 base64 字符串
       const base64 = typeof reply === "string" ? reply : (reply?.audio ?? "");
