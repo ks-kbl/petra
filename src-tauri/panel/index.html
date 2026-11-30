@@ -1088,8 +1088,30 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
     }, delay == null ? 120 : delay);
   }
 
-  /** 底下那个胶囊闪一下「已生效」，1.2 秒后自己消失（不打断操作） */
-  let flashTimer = null;
+  /**
+   * 把 tts.* 里还没发出去的补丁立刻发掉。
+   *
+   * 换供应商/换模型会重画整张卡片，重画前的输入只存在 pendingPatches 和 600ms 定时器里；
+   * 不冲出去就等于"填了但没保存"——用户看到的就是"切回来接口地址没了"。
+   */
+  function flushTtsPatches() {
+    const paths = [...pendingPatches.keys()].filter((p) => p.startsWith("tts."));
+    for (const path of paths) {
+      clearTimeout(commitTimers[path]);
+      const value = pendingPatches.get(path);
+      const patch = {};
+      let cur = patch;
+      const parts = path.split(".");
+      parts.slice(0, -1).forEach((k) => { cur[k] = cur[k] || {}; cur = cur[k]; });
+      cur[parts[parts.length - 1]] = value;
+      pendingPatches.delete(path);
+      api("/api/settings", { method: "POST", body: JSON.stringify({ patch }), keepalive: true })
+        .then(flashSaved)
+        .catch((e) => toast("未生效：" + e.message, "err"));
+    }
+  }
+
+  /** 底下那个胶囊闪一下「已生效」，1.2 秒后自己消失（不打断操作） */  let flashTimer = null;
   function flashSaved() {
     const bar = $("#savebar");
     bar.classList.add("show");
@@ -1468,8 +1490,11 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
     } else if (spec.type === "text") {
       const inp = document.createElement("input");
       inp.type = "text"; inp.value = cur ?? ""; inp.placeholder = spec.placeholder || "";
-      inp.oninput = () => commit(spec.path, inp.value.trim(), 600);
-      ctl.appendChild(inp);
+      // 语音那组的字段会被"换供应商/换模型"重画，攒 600ms 容易在重画前没落盘（用户反馈
+      // 接口地址切回来就没了）；所以：tts.* 攒得短一点，并且**失焦立刻提交**一次。
+      const fast = spec.path.startsWith("tts.");
+      inp.oninput = () => commit(spec.path, inp.value.trim(), fast ? 150 : 600);
+      inp.onblur = () => commit(spec.path, inp.value.trim(), 0);      ctl.appendChild(inp);
       // 模型这一栏额外挂「已获取的模型」芯片：拉取完直接点，不用手打
       if (spec.path === "assistant.model") {
         const models = (state.meta.data || {}).assistantModels || [];
@@ -1562,7 +1587,9 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
         // 生图供应商决定"要不要显示接口地址"这类联动：改了就地重画一次，
         // 否则新字段要等下一次 refresh（用户反馈过"选了自定义还得点刷新才看到地址框"）
         if (spec.path === "assistant.image.provider") renderSection();
-        // 语音也是同一类联动：换供应商换掉整组字段，换模型换掉整份语言列表
+        // 语音也是同一类联动：换供应商换掉整组字段，换模型换掉整份语言列表。
+        // 重画之前必须把这一组还没落盘的输入冲出去，否则"刚填的接口地址"会被一起丢掉。
+        if (spec.path === "tts.provider" || spec.path === "tts.aliyunModel") flushTtsPatches();
         if (spec.path === "tts.provider") renderSection();
         if (spec.path === "tts.aliyunModel") {
           const lang = ((state.settings || {}).assistant || {}).outputLanguage || "";
