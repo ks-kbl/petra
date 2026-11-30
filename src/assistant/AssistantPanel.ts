@@ -20,7 +20,9 @@ import { dailyDraw, hasDrawnToday, getTodayDraw, getCollectionProgress } from ".
 import { loadDiaries, getDiary } from "../features/diary/DiaryManager";
 import { composePersonaAnchor, loadSettings, saveSettings } from "../utils/settings";
 import { getApiKey, currentKeyScope, normalizeOpenAIBase } from "./apiKey";
-import { buildLanguageInstruction, langNameOf, splitTranslation } from "../utils/outputLanguage";
+import { buildLanguageInstruction, buildSpeechStyleNote, isChineseOutput, isDialect, langNameOf, splitTranslation } from "../utils/outputLanguage";
+import { buildThinkNotes } from "./thinkNotes";
+import { parseProsodyMarks } from "../tts/prosodyMarks";
 import { appNameFromTitle, frontWindowForModel, isDesktopWindow, isOwnWindow } from "../utils/foregroundApp";
 import {
   buildCardCommentPrompt,
@@ -1964,19 +1966,24 @@ function bubbleEmotion(detected: EmotionTag): EmotionTag {
  * 流式着色钩子：气泡边显示文字边识别情绪，让颜色尽早出现（原来要等整段输出完才变色）。
  * 识别到的情绪会被记住，供收尾时复用（避免"中途有色、收尾又变白/丢 emoji"）。
  */
-function makeStreamColorHook(el: HTMLElement): {
+function makeStreamColorHook(el: HTMLElement, sink?: (delta: string) => void): {
   push: (delta: string) => void;
   lastEmotion: () => EmotionTag;
 } {
   let lastEmo: EmotionTag = "neutral";
   let lastAt = 0;
+  // 情绪判定要跟着"已经吐出来的全部文字"走，而不是气泡里当前显示到哪 ——
+  // sink 模式下气泡是逐字慢慢打的，拿它判会一直判不出情绪。
+  let acc = "";
   return {
     push: (delta: string) => {
-      bubbleBody(el).textContent += delta;
+      acc += delta;
+      if (sink) sink(delta);
+      else bubbleBody(el).textContent += delta;
       const now = Date.now();
       if (now - lastAt < 250) return; // 节流：最多每 250ms 重新判定一次
       lastAt = now;
-      const emo = classifyAssistantEmotion(getBubbleText(el));
+      const emo = classifyAssistantEmotion(acc);
       if (emo !== "neutral") {
         lastEmo = emo;
         if (el.dataset.emotion !== emo) el.dataset.emotion = emo;
@@ -1995,7 +2002,7 @@ function buildChatContext(nickname: string, outputLang: string): string {
   // 称呼在聊天轮里也重申一遍（人设里已经有了，这里贴着这轮对话再说一次）：
   // 只允许用设置里那一个称呼，不许随语境换着叫。
   if (nickname) {
-    if (outputLang && outputLang !== "zh-cn") {
+    if (!isChineseOutput(outputLang)) {
       parts.push(`用户昵称：${nickname}（用${langNameOf(outputLang)}称呼，不要翻译成中文，也不要换成别的叫法；不需要每轮都称呼）`);
     } else {
       parts.push(`对用户的称呼固定是「${nickname}」，用到时只这么叫，也可以不称呼`);
@@ -2027,7 +2034,11 @@ async function sendTurn(text: string) {
   if (busy || clearingHistory) return;
   markConversationActivity();
   const s = loadSettings();
-  const ttsKey = await invoke<string>("get_tts_key").catch(() => "");
+  // Key 按供应商分槽：这里必须带上当前那一家，否则百炼用户会拿到火山的空槽
+  // （表现就是"气泡演完了但一点声音都没有"）。
+  const ttsKey = await invoke<string>("get_tts_key", {
+    provider: (s.tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc",
+  }).catch(() => "");
   ttsPlayer.setConfig(s.tts.enabled, ttsKey, s.tts.speakerId, s.assistant.outputLanguage ?? "");
   // 新消息开始就掐掉上一段语音：否则旧回复还在朗读，新回复的语音排在旧队列后面，
   // 用户听到的内容和屏幕上的新回复完全对不上。
@@ -2164,7 +2175,7 @@ async function sendTurn(text: string) {
   // 生气了可以"不干活"：只拒社交类请求，第二次必做、每天最多 2 次、
   // 说「认真的」立刻照做（边界见 refusal.ts）。拒绝也要说清楚为什么。
   {
-    const hasRegister = (!outLang || outLang === "zh-cn") && registerTurn.forReply !== "default";
+    const hasRegister = isChineseOutput(outLang) && registerTurn.forReply !== "default";
     const refuseLine = explicitEdit || !!memoryOutcome || hasRegister || presence.suppressAmbient || turn.intent === "vent" || turn.intent === "repair" || turn.intent === "close" || turn.intent === "progress"
       ? "" : lifeRuntime.maybeRefuse(text, Date.now());
     if (refuseLine) {
@@ -2186,7 +2197,14 @@ async function sendTurn(text: string) {
   const music = !explicitEdit && asksAboutCurrentMusic(text);
   busy = true;
   const loading = addBubble("ai", "");
-  const colorHook = makeStreamColorHook(loading);
+  // 语音开着时：气泡**先空着**，等语音真要开口了再一次性铺满（用户要求：
+  // 整段一次出现、不要一个字一个字冒；方言和普通话对照也一起出现）。
+  // 关掉语音或关了这个开关就还是原来的流式直显。
+  const speechSync = ttsPlayer.configured && s.tts.syncBubble !== false;
+  let speechStarted = false;
+  if (speechSync) ttsPlayer.onSegmentStart(() => { speechStarted = true; });
+  // 同步模式下不往气泡里写流式文字（只喂给情绪识别）
+  const colorHook = makeStreamColorHook(loading, speechSync ? () => {} : undefined);
   let streamed = false;
   try {
     const media = music ? await invoke<MediaPayload | null>("current_music_metadata").catch(() => null) : null;
@@ -2221,6 +2239,8 @@ async function sendTurn(text: string) {
     }
     const imgState = await imageReadyState();
     let finished = false;
+    /** 本轮实际产出的正文（循环外用；气泡里的可见文字可能还没画出来，不能拿它判断空不空） */
+    let lastReplyText = "";
     let expressionPlayed = false;
     let speakingCue: EmotionTag = "neutral";
     const reactToReply = (cue: EmotionTag) => {
@@ -2260,7 +2280,17 @@ async function sendTurn(text: string) {
           ? "【生图能力】生图接入已选好供应商，但**还没填生图模型的 Key**。用户让你画图时，直接用一句话说清楚：生图还没配 Key，让他去「控制面板 → 小助手 → 生图模型接入」粘贴 Key。不要假装在画，也不要调用 generate_image。"
           : "【生图能力】**没有接入生图模型**（生图是独立接入，和对话模型分开）。用户让你画图时，直接用一句话说清楚：现在还不能画图，让他去「控制面板 → 小助手 → 生图模型接入」选个供应商、填 Key、获取模型列表。不要假装在画，也不要调用 generate_image。";
       const expiredNote = expiredTaskNote(history, Date.now());
-      const extraCtxWithLang =
+      // 回复前先想一下（失败/超时返回空串，绝不因此不回复）
+      const thinkNote = s.assistant.thinkMode && s.assistant.thinkMode !== "off" && budget.rounds === 1
+        ? await buildThinkNotes({
+            provider: s.assistant.provider,
+            apiKey,
+            model: s.assistant.model,
+            customBaseUrl: s.assistant.customBaseUrl,
+            userText: text,
+            deep: s.assistant.thinkMode === "deep",
+          })
+        : "";      const extraCtxWithLang =
         buildChatContext(s.assistant.nickname, s.assistant.outputLanguage ?? "") +
         (lifeCtx ? "\n\n" + lifeCtx : "") +
         "\n\n" + imageCtx + "\n\n" + recentImageBlock() +
@@ -2268,7 +2298,9 @@ async function sendTurn(text: string) {
         (autoScreenAttached ? "\n\n" + AUTO_SCREEN_NOTE : "") +
         (musicCtx ? "\n\n" + musicCtx : "") +
         (expiredNote ? "\n\n" + expiredNote : "") +
-        "\n\n" + turnReplyGuide(turn.intent, turn.replyToGreeting) + "\n\n" + [presence.note, scopeGuide, memoryOutcomeGuide, langInstruction].filter(Boolean).join("\n\n");
+        "\n\n" + turnReplyGuide(turn.intent, turn.replyToGreeting) + "\n\n" + ([presence.note, scopeGuide, memoryOutcomeGuide, buildSpeechStyleNote(s.assistant.outputLanguage ?? ""), thinkNote.trim(),
+        // 让 AI 自己决定"哪个词该拖/该重"：它只标位置，毫秒和倍数由本地 DSP 算\n        "【语气标记（可选，用户看不到）】必要时可以用 [拖]词[/拖] 标「这个字拖长一点」、[重]词[/重] 标「这里加重」；一条回复最多 1~2 处，只在真要强调时才用，别解释这些标记。",
+        langInstruction].filter(Boolean).join("\n\n"));
 
       let replyLead = "";
       const res = await chatStream(
@@ -2326,7 +2358,10 @@ async function sendTurn(text: string) {
       const rawText = res.text;
       // 分离翻译：原文 + --- + 翻译
       const split = splitTranslation(rawText);
-      const mainText = split.main;
+      // 台词里可能带 [拖]…[/拖] / [重]…[/重] 韵律标记：显示、入历史、翻译都用剥掉标记的正文；
+      // 标记本身由语音那侧解析执行（pushDelta 收到的是流式原文，标记还在）。
+      const mainText = parseProsodyMarks(split.main).plain;
+      lastReplyText = mainText;
       let transText = split.trans;
       // 历史里**原文放前面**、中文翻译跟在 `---` 后面。
       // 只存中文翻译的话，模型看到自己历轮发言全是中文，下一轮就顺着中文回
@@ -2347,39 +2382,108 @@ async function sendTurn(text: string) {
       })();      // 情感反馈
       const finalEmo = classifyAssistantEmotion(mainText);
       const aiEmo = finalEmo !== "neutral" ? finalEmo : speakingCue;
-      setBubbleText(loading, "");
-      bubbleBody(loading).append(document.createTextNode(aiEmo !== "neutral" ? `${emotionEmoji(aiEmo)} ${mainText}` : mainText));
-      if (transText) {
-        const div = document.createElement("div");
-        div.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
-        div.textContent = transText;
-        bubbleBody(loading).appendChild(div);
-      } else if (outLang && outLang !== "zh-cn" && mainText) {
-        // 自动翻译：异步请求中文翻译
-        const transDiv = document.createElement("div");
-        transDiv.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
-        transDiv.textContent = "翻译中...";
-        // 挂进正文层（不是气泡根）：译文要跟原文一起滚，否则长回复里译文会跑到滚动区外面
-        bubbleBody(loading).appendChild(transDiv);
-        (async () => {
-          try {
-            const t = await chatStream(
-              s.assistant.provider, apiKey, s.assistant.model,
-              [], "你是翻译器，把以下文本翻译成中文，只输出翻译结果：",
-              [], "", () => {}, false,
-              `翻译：${mainText}`,
-            );
-            transText = t.text.trim();
-            transDiv.textContent = transText;
-            // 历史里**原文必须留着**：只存中文翻译的话，模型看到自己历轮发言全是中文，
-            // 下一轮就顺着中文继续说（"设置日语却回中文"的另一半原因）。
-            // 用条目引用而不是 history[最后一条] —— 翻译是异步的，期间可能已经又插了新消息。
-            assistantEntry.content = `${mainText}\n---\n${transText}`;
-            saveHistory();
-          } catch {
-            transDiv.remove();
-          }
+      /**
+       * 一次性铺满气泡：正文 + 情绪 emoji + （方言）普通话对照 + （外语）中文翻译。
+       *
+       * 只调用一次：外面用 `paint` 把"什么时候出现"卡住（等语音开播），
+       * 这里只负责"出现时长什么样"。
+       */
+      let bubblePainted = false;
+      const paintBubble = (glossText: string) => {
+        if (bubblePainted) return;
+        bubblePainted = true;
+        setBubbleText(loading, "");
+        bubbleBody(loading).append(document.createTextNode(aiEmo !== "neutral" ? `${emotionEmoji(aiEmo)} ${mainText}` : mainText));
+        // 方言：普通话对照跟原文同一个气泡、同一时刻出现（用户要"一起显示"）
+        if (glossText) {
+          const gdiv = document.createElement("div");
+          gdiv.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
+          gdiv.textContent = `普通话对照：${glossText}`;
+          bubbleBody(loading).appendChild(gdiv);
+        }
+        if (transText) {
+          const div = document.createElement("div");
+          div.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
+          div.textContent = transText;
+          bubbleBody(loading).appendChild(div);
+        } else if (!isChineseOutput(outLang) && mainText) {
+          // 外语：自动翻译（异步补在下面，正文已经一次性出来了）
+          const transDiv = document.createElement("div");
+          transDiv.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
+          transDiv.textContent = "翻译中...";
+          bubbleBody(loading).appendChild(transDiv);
+          (async () => {
+            try {
+              const t = await chatStream(
+                s.assistant.provider, apiKey, s.assistant.model,
+                [], "你是翻译器，把以下文本翻译成中文，只输出翻译结果：",
+                [], "", () => {}, false,
+                `翻译：${mainText}`,
+              );
+              transText = t.text.trim();
+              transDiv.textContent = transText;
+              // 历史里**原文必须留着**：只存中文翻译的话，模型看到自己历轮发言全是中文，
+              // 下一轮就顺着中文继续说（"设置日语却回中文"的另一半原因）。
+              assistantEntry.content = `${mainText}\n---\n${transText}`;
+              saveHistory();
+            } catch {
+              transDiv.remove();
+            }
+          })();
+        }
+      };
+
+      // 方言 → 普通话对照：跟原文一起出现，所以要在"亮相"之前拿到（最多等 3 秒）
+      const needGloss = isDialect(outLang) && s.tts.dialectGloss !== false && Boolean(mainText);
+      const glossPromise: Promise<string> = needGloss
+        ? chatStream(
+            s.assistant.provider, apiKey, s.assistant.model,
+            // 待翻译的原文必须走 **user 消息**：以前塞在 extraContext 里，模型把它当对话，
+            // 于是回了"好的，把方言发给我吧"这种话（被用户截图抓到）。规则写在 system。
+            [{ role: "user", content: mainText }],
+            "你是方言转普通话的翻译器：把用户这句话改写成通顺的普通话，只输出改写后的句子本身。不要解释、不要回应内容、不要加引号、不要加前缀。",
+            [], "", () => {}, false,
+            "",
+          ).then((g) => {
+            const t = g.text.trim().replace(/^[「『"']+|[」』"']+$/g, "").trim();
+            // 明显是在"对话"而不是"翻译"：宁可这次不显示对照，也别给用户看一句莫名其妙的话
+            if (!t) return "";
+            if (/^(好的|可以|没问题|收到|明白了|请把|把方言)/.test(t)) return "";
+            if (/发给我|改成普通话|翻译成|方言原话/.test(t)) return "";
+            return t;
+          }).catch(() => "")
+        : Promise.resolve("");
+
+      if (speechSync) {
+        // 等两件事：①语音真的开口（第一段开始播）；②方言对照回来了。
+        // 都齐了再一次性显示；等不到就按超时兜底，绝不把文字扣住不放。
+        const t0 = Date.now();
+        void (async () => {
+          const glossText = await Promise.race([
+            glossPromise,
+            new Promise<string>((resolve) => { window.setTimeout(() => resolve(""), 3000); }),
+          ]);
+          const waitStart = () => {
+            if (speechStarted || Date.now() - t0 > 3000) {
+              paintBubble(glossText);
+              return;
+            }
+            window.setTimeout(waitStart, 80);
+          };
+          waitStart();
         })();
+      } else {
+        // 没开语音：文字该立刻出现，对照回来再补一行（观感和打字机无关）
+        paintBubble("");
+        if (needGloss) {
+          void glossPromise.then((g) => {
+            if (!g) return;
+            const gdiv = document.createElement("div");
+            gdiv.style.cssText = "font-size:11px;opacity:0.55;margin-top:4px;white-space:pre-wrap;";
+            gdiv.textContent = `普通话对照：${g}`;
+            bubbleBody(loading).appendChild(gdiv);
+          });
+        }
       }
       if (aiEmo !== "neutral") {
         reactToReply(visibleReplyCue(mainText.trimEnd() + (/[。！？!?]$/.test(mainText.trimEnd()) ? "" : "。"), classifyAssistantEmotion));
@@ -2431,12 +2535,18 @@ async function sendTurn(text: string) {
 
     // 每轮记一个情绪采样（判断"他这几天状态怎么样"用）
     sampleMoodNow();
-    if (!getBubbleText(loading).trim()) setBubbleText(loading, "(空回复)");
+    // 不再塞「(空回复)」这种占位（用户明确不要）：真没产出就当成极短气泡直接收掉。
+    const emptyReply = !lastReplyText.trim();
     // 回复说完就淡出（用户要求：「两段话说完了气泡也没有消失」）。
     // 以前这里刻意不淡出，气泡就一直挂到下一轮、把桌宠挡个正着。
     // 语音开着就等这一段播完再按字数计时（onIdle 只在「队列空且未在播」时触发一次，
     // 合成失败/没排上队时永不触发 -> 120 秒兜底）；语音关着直接按字数计时。
-    if (ttsPlayer.configured) {
+    if (emptyReply) {
+      // 空回复：不显示任何占位文字，0.4 秒后自己消失（也不再等语音）。
+      // 顺手在日志里留一笔：到底是模型真没吐字、还是被解析/工具轮吃掉了，事后能查。
+      void invoke("debug_mark", { msg: "[chat] 空回复（模型没吐字或被工具轮吃掉）" }).catch(() => {});
+      scheduleFade(loading, 400);
+    } else if (ttsPlayer.configured) {
       let armed = false;
       const arm = () => {
         if (armed) return;
@@ -3325,7 +3435,7 @@ async function generateProactive(cancelled: () => boolean): Promise<boolean> {
     previousGreeting: previous ? { summary: previous.summary, greeting: previous.greeting } : null,
     recentGreetingTopics: todayTopics,
     sharedThread: sharedThread?.quote,
-    registerReminder: outLang && outLang !== "zh-cn" ? "" : conversationReplyReminder(outLang, conversationRegister),
+    registerReminder: !isChineseOutput(outLang) ? "" : conversationReplyReminder(outLang, conversationRegister),
   });
 
 
