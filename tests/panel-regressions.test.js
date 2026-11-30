@@ -46,7 +46,7 @@ function load(file, dependencies, globals = {}) {
   const posted = [];
   let probeState;
   const probeCtx = vm.createContext({
-    renderTtsProbeStatus() {}, ttsProbeUI: { id: '', message: '', error: false },
+    flushVoiceSettings: async () => {}, renderTtsProbeStatus() {}, ttsProbeUI: { id: '', message: '', error: false },
     api: async (url, opts) => {
       if (url === '/api/action') {
         const action = JSON.parse(opts.body);
@@ -88,6 +88,146 @@ function load(file, dependencies, globals = {}) {
   assert.equal(stored.boundsPaddings.A.left, 15);
   assert.equal(stored.boundsPaddings.A.right, 20);
   assert.equal(stored.boundsPaddings.B.left, 30, 'other model bounds remain unchanged');
+
+  // 语音字段从已经选中的槽投影，快切与延迟保存不得把 A 槽写进 B。
+  const lang = load('src/utils/outputLanguage.ts', {});
+  const profiles = load('src/tts/voiceProfiles.ts', { '../utils/outputLanguage': lang });
+  const flash = 'cosyvoice-v3.5-flash', plus = 'cosyvoice-v3.5-plus', v2 = 'cosyvoice-v2';
+  const slotA = `aliyun:${flash}`, slotB = `aliyun:${plus}`;
+  const idA = `${flash}-voice-a`, idB = `${plus}-voice-b`, idVolc = 'S_volc-demo';
+  const voiceCalls = [];
+  Object.assign(ctx, {
+    projectActiveTtsVoice: profiles.projectActiveTtsVoice,
+    syncTtsPlayer: () => voiceCalls.push({ ...ctx.settings.tts }),
+  });
+  stored.tts = {
+    enabled: true, provider: 'aliyun', aliyunModel: flash, aliyunHost: 'https://example.invalid',
+    speakerId: idA, speakerIds: { [slotA]: idA, [slotB]: idB, volc: idVolc },
+    languages: { [slotA]: 'zh-yue', [slotB]: 'ja', volc: 'en' },
+  };
+  stored.assistant.outputLanguage = 'zh-yue';
+  await ctx.applyPanelPatch({ tts: { aliyunModel: plus } });
+  assert.equal(stored.tts.speakerId, idB);
+  assert.equal(voiceCalls.at(-1).speakerId, idB, '播放器只能收到新模型自己的音色');
+  assert.equal(stored.assistant.outputLanguage, 'ja');
+  // 特意让旧输入晚到；作用的是原槽，不是 Plus。
+  await ctx.applyPanelPatch({ tts: { speakerIds: { [slotA]: `${idA}-new` }, languages: { [slotA]: 'en' } } });
+  await ctx.applyPanelPatch({ tts: { speakerId: idA } }); // 旧版的未标槽补丁不得覆盖派生字段
+  assert.equal(stored.tts.speakerId, idB);
+  assert.equal(stored.assistant.outputLanguage, 'ja');
+  await ctx.applyPanelPatch({ tts: { provider: 'volc' } });
+  assert.equal(stored.tts.speakerId, idVolc);
+  assert.equal(stored.assistant.outputLanguage, 'en');
+  await ctx.applyPanelPatch({ tts: { provider: 'aliyun', aliyunModel: v2 } });
+  assert.equal(stored.tts.speakerId, '', '没配过的模型不继承厂商或上一模型的 ID');
+  assert.equal(stored.assistant.outputLanguage, '');
+  await ctx.applyPanelPatch({ tts: { aliyunModel: flash } });
+  assert.equal(stored.tts.speakerId, `${idA}-new`);
+  assert.equal(stored.assistant.outputLanguage, 'en');
+
+  const reopened = JSON.parse(JSON.stringify(stored));
+  profiles.hydrateTtsVoiceProfiles(reopened);
+  assert.equal(reopened.tts.speakerId, `${idA}-new`);
+  assert.equal(reopened.assistant.outputLanguage, 'en');
+  assert.equal(profiles.readTtsVoiceProfile(reopened.tts, 'aliyun', plus).speakerId, idB);
+  assert.equal(profiles.readTtsVoiceProfile(reopened.tts, 'volc').speakerId, idVolc);
+  assert.equal(reopened.tts.aliyunHost, 'https://example.invalid');
+  const legacy = { tts: { provider: 'volc', aliyunModel: plus, speakerId: idA,
+    speakerIds: { aliyun: idB, volc: idVolc } }, assistant: { outputLanguage: 'en' } };
+  profiles.hydrateTtsVoiceProfiles(legacy);
+  assert.equal(legacy.tts.speakerId, idVolc, '升级时移除错误归属，但保留已配的火山 ID');
+  assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', flash).speakerId, idA);
+  assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', plus).speakerId, idB);
+  assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', v2).speakerId, '');
+  await ctx.applyPanelPatch({ tts: { speakerIds: { [slotA]: '' } } });
+  profiles.hydrateTtsVoiceProfiles(stored);
+  assert.equal(stored.tts.speakerId, '', '显式清空的槽在重启后不会被旧值填回');
+
+  // 执行面板实际的保存队列：模型 v3.5 的点必须是槽名的一部分，不是 JSON 路径。
+  const outbox = [];
+  const acknowledgements = [];
+  const web = vm.createContext({
+    state: { settings: { tts: { provider: 'aliyun', aliyunModel: flash, speakerIds: { [slotA]: idA, [slotB]: idB } } } },
+    setTimeout() {}, clearTimeout() {}, flashSaved() {}, toast() {},
+    api: async (url, opts) => {
+      assert.equal(url, '/api/settings');
+      outbox.push(JSON.parse(opts.body).patch.tts);
+      return new Promise(resolve => acknowledgements.push(resolve));
+    },
+  });
+  vm.runInContext(html.slice(html.indexOf('  let pendingVoicePatch ='), html.indexOf('  /** 底下那个胶囊闪一下')), web);
+  web.commitVoiceSettings({ speakerIds: { [slotA]: `${idA}-edited` } }, 150);
+  web.commitVoiceSettings({ aliyunModel: plus });
+  web.commitVoiceSettings({ provider: 'volc' });
+  const drained = web.flushVoiceSettings();
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  await turn();
+  assert.deepEqual(outbox, [{ aliyunModel: plus, speakerIds: { [slotA]: `${idA}-edited` } }]);
+  assert.equal(web.voiceSlotFor(web.state.settings.tts), 'volc');
+  acknowledgements[0]();
+  await turn();
+  assert.deepEqual(outbox[1], { provider: 'volc' }, '切换请求有序，未确认的旧请求不能被后续切换超车');
+  acknowledgements[1]();
+  await drained;
+
+  // 用最小 DOM 执行右键实际弹窗，模型 change 发生时 DOM select 已经是新值。
+  class Element {
+    constructor() { this.children = new Map(); this.value = ''; this.style = {}; this.isConnected = true; }
+    setAttribute() {}
+    remove() { this.isConnected = false; }
+    querySelector(selector) {
+      const key = selector.slice(1);
+      for (const [id, child] of this.children) {
+        if (id === key) return child;
+        const nested = child.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+    set innerHTML(html) {
+      this.children.clear();
+      for (const [, tag, id, props] of html.matchAll(/<(input|select|div|button) id="([^"]+)"([^>]*)>/g)) {
+        const child = new Element();
+        child.value = /value="([^"]*)"/.exec(props)?.[1] || '';
+        if (tag === 'select') {
+          const content = html.split(`id="${id}"`)[1].split('</select>')[0];
+          child.value = /value="([^"]*)" selected/.exec(content)?.[1] ?? /value="([^"]*)"/.exec(content)?.[1];
+        }
+        this.children.set(id, child);
+      }
+    }
+  }
+  let dlg;
+  let dialogStored = structuredClone(reopened);
+  const dialogSource = mainSource.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'showTtsDialog');
+  const dialogCtx = vm.createContext({ ...profiles, ttsLanguageOptions: lang.ttsLanguageOptions,
+    settings: null, document: { getElementById: () => dlg, createElement: () => new Element(), body: { appendChild: el => { dlg = el; } } },
+    keepDialogFullyVisible() {}, toast() {}, syncTtsPlayer() {}, loadSettings: () => structuredClone(dialogStored),
+    loadTtsKey: async () => '', saveSettings: s => { dialogStored = structuredClone(s); },
+  });
+  vm.runInContext(ts.transpileModule(dialogSource.getText(mainSource), { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, dialogCtx);
+  dialogCtx.showTtsDialog();
+  const field = id => dlg.querySelector('#tts-' + id);
+  const model = value => { field('model').value = value; field('model').onchange(); };
+  assert.equal(field('s').value, `${idA}-new`);
+  field('s').value = `${idA}-draft`;
+  model(plus);
+  assert.equal(field('s').value, idB);
+  assert.equal(field('lang').value, 'ja');
+  field('s').value = `${idB}-draft`;
+  field('p-volc').onclick();
+  assert.equal(field('s').value, idVolc);
+  field('p-aliyun').onclick();
+  assert.equal(field('s').value, `${idB}-draft`);
+  model(flash);
+  assert.equal(field('s').value, `${idA}-draft`);
+  model(v2);
+  assert.equal(field('s').value, '');
+  await field('ok').onclick();
+  assert.equal(dialogStored.tts.aliyunModel, v2, '允许选择尚未配置音色的模型');
+  assert.equal(dialogStored.tts.speakerId, '');
+  assert.equal(dialogStored.tts.speakerIds[slotA], `${idA}-draft`);
+  assert.equal(dialogStored.tts.speakerIds[slotB], `${idB}-draft`);
 
   const logic = load('src/asr/asrLogic.ts', {});
   const wakeGate = { holdWake: () => {}, releaseWake: () => {}, wakeHeld: () => false };

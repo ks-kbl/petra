@@ -4662,7 +4662,7 @@ fn wrap_ssml_breaths(text: &str) -> String {
     let mut breaks = 0usize;
     // 距上次停顿已经过了多少个字（标点不计）：太短的句子不插停顿
     let mut since = 0usize;
-    for ch in escaped.chars() {
+    for (pos, ch) in escaped.char_indices() {
         out.push(ch);
         if !matches!(ch, '，' | '、' | '；' | '：' | '。' | '！' | '？' | '…' | ' ' | '\n' | '\r') {
             since += 1;
@@ -4681,7 +4681,8 @@ fn wrap_ssml_breaths(text: &str) -> String {
             _ => None,
         };
         if let Some(ms) = ms {
-            if since >= 10 {
+            // 句尾留白由播放器负责，不在同一句末尾再叠一次停顿。
+            if since >= 10 && escaped[pos + ch.len_utf8()..].chars().any(char::is_alphanumeric) {
                 out.push_str(&format!("<break time=\"{ms}ms\"/>"));
                 breaks += 1;
                 since = 0;
