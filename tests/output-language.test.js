@@ -137,10 +137,10 @@ check(
   ol.isChineseOutput("zh-sichuan") && ol.isChineseOutput("zh-cn") && ol.isChineseOutput("") && !ol.isChineseOutput("ja"),
 );
 check(
-  "方言交给百炼的指令带上口语/短句要求",
+  "★ 方言交给百炼的指令要求连贯、别一字一顿（而不是「句子短」）",
   /四川话/.test(ol.ttsDialectInstruction("zh-sichuan")) &&
     /口语/.test(ol.ttsDialectInstruction("zh-sichuan")) &&
-    /句子短|短句/.test(ol.ttsDialectInstruction("zh-sichuan")) &&
+    /连贯|别一字一顿/.test(ol.ttsDialectInstruction("zh-sichuan")) &&
     ol.ttsDialectInstruction("ja") === "",
 );
 
