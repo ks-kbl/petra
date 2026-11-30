@@ -178,6 +178,39 @@ const EMOTION_VOICE: Record<string, { rate: number; pitch: number }> = {
   neutral: { rate: 0, pitch: 0 },
 };
 
+/**
+ * 情绪 → 百炼 CosyVoice 的 `instruction` 口令（中文，给模型听的那种"导演提示"）。
+ *
+ * 官方限制：instruction 最多 100 个"字符"，**汉字按 2 个算**，也就是约 50 个汉字封顶；
+ * 所以每句都控制在 30 字以内，别塞成长段落（超了整次请求会被判参数错）。
+ * 跟火山的 cot 标签是两套东西，只在 provider = aliyun 时用。
+ */
+const COSY_INSTRUCTION: Record<string, string> = {
+  happy: "语气轻快，带点笑意，语速稍快。",
+  shy: "语气害羞，声音偏软，语速稍慢。",
+  sad: "语气低落，声音发闷，语速慢一些。",
+  angry: "语气有点冲，咬字用力，语速稍快。",
+  surprised: "语气惊讶，音调略高，节奏有起伏。",
+  neutral: "语气自然，像平时聊天一样。",
+};
+
+/**
+ * 把「这句的情绪 + 她当下心情」换算成百炼 CosyVoice 的语气参数（纯函数，可单测）。
+ *
+ * 两个坑都在这里收口：
+ * ① 火山的 speech_rate 是"偏移百分比"（±10），百炼的 rate 是"倍率"（0.5~2.0）——
+ *    直接对传的话 +6 会变成 6 倍速，所以统一除以 100 再取两位小数；
+ * ② 情绪口令只跟「增强语气」开关走：关着就只调语速，不擅自替用户演。
+ */
+export function cosyTone(emotion: string, moodRate: number, enhanced: boolean): TtsTonePayload {
+  const emo = EMOTION_TONE[emotion] ? emotion : "neutral";
+  const voice = EMOTION_VOICE[emo] ?? EMOTION_VOICE.neutral;
+  const raw = Math.max(-16, Math.min(16, voice.rate + (moodRate || 0)));
+  const tone: TtsTonePayload = { rate: Math.round((1 + raw / 100) * 100) / 100 };
+  if (enhanced) tone.instruction = COSY_INSTRUCTION[emo] ?? COSY_INSTRUCTION.neutral;
+  return tone;
+}
+
 /** CoT 语音标签里用的短标签（太长会把单句撑过 64 字限制） */
 const EMOTION_TAG_TEXT: Record<string, string> = {
   happy: "开心",
@@ -275,6 +308,12 @@ interface TtsTonePayload {
   speechRate?: number;
   pitch?: number;
   sectionId?: string;
+  /** 百炼 CosyVoice：自然语言情绪口令 */
+  instruction?: string;
+  /** 百炼 CosyVoice：整段语速倍率 0.5~2.0（火山用 speechRate，是偏移量） */
+  rate?: number;
+  /** 百炼 CosyVoice：音量 0~100 */
+  volume?: number;
 }
 
 /** 单句文本 + 标签后最好别超过 64 字（官方建议，标签也计入） */
@@ -428,7 +467,13 @@ class TTSPlayer {
    * 于是「等播完再淡出」永远是死代码，长回复的气泡在朗读到一半时就消失了。
    */
   get configured(): boolean {
-    return this.enabled && Boolean(this.apiKey) && Boolean(this.speakerId);
+    if (!this.enabled || !this.apiKey || !this.speakerId) return false;
+    // 百炼的域名里带业务空间 ID，没填接口地址等于没配好：这时候还返回 true，
+    // 气泡会"等语音播完"空等到超时。
+    if ((loadSettings().tts.provider ?? "volc") === "aliyun") {
+      return Boolean((loadSettings().tts.aliyunHost ?? "").trim());
+    }
+    return true;
   }
 
   pushDelta(delta: string) {
@@ -570,6 +615,11 @@ class TTSPlayer {
     const t = loadSettings().tts;
     const emo = EMOTION_TONE[this.emotionTag] ? this.emotionTag : "neutral";
     const voice = EMOTION_VOICE[emo] ?? EMOTION_VOICE.neutral;
+    // 阿里云 CosyVoice 是另一套参数体系，在这里就分叉：火山的 cot 标签 / context_texts /
+    // 表现力模型一旦漏到百炼那边，轻则被当噪声、重则整次请求被判参数错。
+    if ((t.provider ?? "volc") === "aliyun") {
+      return { text, tone: cosyTone(emo, this.moodTone.rate, Boolean(t.enhanced)) };
+    }
     // 语速/音调这两项**和"增强语气"开关无关**：它们是 audio_params 里的标准字段，
     // 标准模型也吃。以前整段被 enhanced 开关挡住，于是"没开增强语气"的人永远听不出
     // 情绪变化——这正是"切语气听不出来"的直接原因。
@@ -613,12 +663,18 @@ class TTSPlayer {
       if (typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
         console.debug("[TTS] 送合成：", speakText, tone ?? "(无语气参数)");
       }
+      // 供应商相关参数每句现读：用户在设置里切了供应商，下一句就该走新的，
+      // 不用等重启（火山的 speakerId / 百炼的 voice_id 都塞在同一个字段里）。
+      const ttsCfg = loadSettings().tts;
       const base64 = await invoke<string>("tts_synthesize", {
         apiKey: this.apiKey,
         speaker: this.speakerId,
         text: speakText,
         language: this.testPlayback ? "zh-cn" : this.language || undefined,
         tone,
+        provider: ttsCfg.provider ?? "volc",
+        endpoint: ttsCfg.aliyunHost ?? "",
+        model: ttsCfg.aliyunModel ?? "",
       });
       // 这期间用户已经发了新消息/关了语音：这段音频已经没人要了，别往新一轮的队列里塞
       if (gen !== this.generation) return;

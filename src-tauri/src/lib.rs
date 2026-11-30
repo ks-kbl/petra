@@ -4402,6 +4402,12 @@ struct TtsTone {
     pitch: Option<f64>,
     /// 多轮上下文 id：同一段回复共用，语气更连贯
     section_id: Option<String>,
+    /// 百炼 CosyVoice：自然语言情绪口令（官方限 100 字符，其中汉字按 2 计）
+    instruction: Option<String>,
+    /// 百炼 CosyVoice：整段语速**倍率** 0.5～2.0（火山的 speech_rate 是偏移量，两者不能混用）
+    rate: Option<f64>,
+    /// 百炼 CosyVoice：音量 0～100（默认 50）
+    volume: Option<f64>,
 }
 
 /// 去掉 CoT 语音标签（`<cot text=开心>句子</cot>` 只保留句子）。
@@ -4537,6 +4543,308 @@ async fn post_tts(client: &reqwest::Client, api_key: &str, resource_id: &str, bo
     Ok(combined)
 }
 
+/// 百炼（阿里云）CosyVoice 的合成接口路径。
+///
+/// 与火山那条路只差三处，所以两套实现共用 `tts_synthesize` 一个命令：
+/// ① 域名里带**业务空间 ID**（`https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com`），
+///    所以地址由用户从控制台粘过来，见 `aliyun_base`；
+/// ② 语速/音高/音量是 `input` 里的标准字段（火山是 audio_params + additions）；
+/// ③ 情绪用 `instruction` 自然语言口令，没有 cot 标签那一套。
+const ALIYUN_TTS_PATH: &str = "/api/v1/services/audio/tts/SpeechSynthesizer";
+const ALIYUN_DEFAULT_MODEL: &str = "cosyvoice-v3.5-flash";
+
+/// 把用户粘进来的「API Host / 接口地址」收拾成可拼路径的基地址。
+///
+/// 三种常见粘法都要能吃下：只给了域名、给了带 https:// 的域名、把整条接口地址
+/// 连路径一起粘进来（控制台里复制的就是最后这种）。
+fn aliyun_base(host: &str) -> Result<String, String> {
+    let h = host.trim().trim_end_matches('/');
+    if h.is_empty() {
+        return Err(
+            "还没填「接口地址」：阿里云语音要在百炼控制台复制 API Host（形如 https://xxx.cn-beijing.maas.aliyuncs.com），填到 语音设置 → 接口地址"
+                .into(),
+        );
+    }
+    let h = if h.starts_with("http://") || h.starts_with("https://") {
+        h.to_string()
+    } else {
+        format!("https://{h}")
+    };
+    // 连路径一起粘进来的：只留域名部分，路径由我们自己拼，免得拼出两条 /api/v1
+    if let Some(i) = h.find("/api/v1") {
+        return Ok(h[..i].to_string());
+    }
+    Ok(h)
+}
+
+/// 汉字按 2 个字符计（百炼 instruction 的计数规则），超出就截断，别让整次请求因为口令太长废掉。
+fn truncate_aliyun_instruction(s: &str) -> String {
+    let mut out = String::new();
+    let mut cost = 0usize;
+    for ch in s.chars() {
+        let w = match ch {
+            '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' => 2,
+            _ => 1,
+        };
+        if cost + w > 100 {
+            break;
+        }
+        cost += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// 拼一次百炼请求体。`tone` 为空就是只有文本+音色的最小参数。
+fn build_aliyun_body(
+    model: &str,
+    voice: &str,
+    text: &str,
+    tone: Option<&TtsTone>,
+    sample_rate: u32,
+) -> serde_json::Value {
+    let text = strip_cot_tags(text);
+    let mut input = serde_json::Map::new();
+    input.insert("text".into(), serde_json::Value::String(text));
+    input.insert("voice".into(), serde_json::Value::String(voice.to_string()));
+    input.insert("format".into(), serde_json::Value::String("mp3".into()));
+    input.insert("sample_rate".into(), serde_json::json!(sample_rate));
+    // 50 是官方默认音量；"她今天心情好所以大声一点"这类整体音量倍率由本地播放时做，
+    // 不在这里重复乘一遍（否则会叠两次）。
+    input.insert("volume".into(), serde_json::json!(50));
+    if let Some(t) = tone {
+        if let Some(r) = t.rate.filter(|r| *r > 0.0) {
+            input.insert("rate".into(), serde_json::json!(r.clamp(0.5, 2.0)));
+        }
+        if let Some(p) = t.pitch.filter(|p| *p > 0.0) {
+            input.insert("pitch".into(), serde_json::json!(p.clamp(0.5, 2.0)));
+        }
+        if let Some(v) = t.volume {
+            input.insert("volume".into(), serde_json::json!(v.clamp(0.0, 100.0)));
+        }
+        if let Some(ins) = t.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            input.insert(
+                "instruction".into(),
+                serde_json::Value::String(truncate_aliyun_instruction(ins)),
+            );
+        }
+    }
+    serde_json::json!({ "model": model, "input": serde_json::Value::Object(input) })
+}
+
+/// 从一次返回里挖出音频（Base64 块 / OSS 链接）或错误信息。
+///
+/// 流式和非流式共用：流式把音频放在 `output.audio.data`，非流式只给 `output.audio.url`。
+fn collect_aliyun_output(
+    j: &serde_json::Value,
+    bytes: &mut Vec<u8>,
+    audio_url: &mut Option<String>,
+    err: &mut String,
+) {
+    if let Some(code) = j.get("code").and_then(|c| c.as_str()) {
+        let msg = j.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        *err = format!("{} {}", code, msg).trim().to_string();
+    }
+    if let Some(data) = j.pointer("/output/audio/data").and_then(|d| d.as_str()) {
+        if !data.is_empty() {
+            use base64::Engine as _;
+            if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(data) {
+                bytes.extend_from_slice(&b);
+            }
+        }
+    }
+    if let Some(u) = j.pointer("/output/audio/url").and_then(|u| u.as_str()) {
+        if !u.is_empty() {
+            *audio_url = Some(u.to_string());
+        }
+    }
+}
+
+/// 非流式兜底：只拿 OSS 链接（24 小时有效），音频还要再下一次。
+async fn post_aliyun_plain(
+    client: &reqwest::Client,
+    api_key: &str,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<String, String> {
+    let resp = client
+        .post(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("百炼请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("百炼返回读取失败：{e}"))?;
+    let j: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+        format!(
+            "百炼返回的不是 JSON（HTTP {}）：{}",
+            status.as_u16(),
+            text.chars().take(200).collect::<String>()
+        )
+    })?;
+    let mut bytes = Vec::new();
+    let mut audio_url = None;
+    let mut err = String::new();
+    collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+    if !bytes.is_empty() {
+        use base64::Engine as _;
+        return Ok(format!(
+            "data:{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        ));
+    }
+    if let Some(u) = audio_url {
+        return Ok(u);
+    }
+    if !err.is_empty() {
+        return Err(err);
+    }
+    Err(format!("百炼没有返回音频（HTTP {}）", status.as_u16()))
+}
+
+/// 一次百炼合成，返回 **base64 音频**（和火山那条路同一个返回契约）。
+///
+/// 优先走 SSE：音频块本身就是 Base64，拿到就能播，不用再去 OSS 下第二次；
+/// 服务端不按 SSE 回 / 只给了链接时，再退回非流式那条路。
+async fn aliyun_synthesize(
+    client: &reqwest::Client,
+    api_key: &str,
+    base: &str,
+    body: &serde_json::Value,
+) -> Result<String, String> {
+    let url = format!("{base}{ALIYUN_TTS_PATH}");
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .header("X-DashScope-SSE", "enable")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("百炼请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("百炼返回读取失败：{e}"))?;
+
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut audio_url: Option<String> = None;
+    let mut err = String::new();
+    let mut saw_event = false;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(payload) = t.strip_prefix("data:") else { continue };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
+        saw_event = true;
+        collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+    }
+    // 服务端可能压根没按 SSE 分块（直接把整段 JSON 回过来）——那条也要认
+    if !saw_event {
+        if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
+            collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+        }
+    }
+    if !bytes.is_empty() {
+        use base64::Engine as _;
+        return Ok(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+    if status.is_success() && audio_url.is_none() && err.is_empty() {
+        if let Ok(u) = post_aliyun_plain(client, api_key, &url, body).await {
+            audio_url = Some(u);
+        }
+    }
+    if let Some(u) = audio_url {
+        let fetched = client
+            .get(&u)
+            .send()
+            .await
+            .map_err(|e| format!("音频下载失败：{e}"))?;
+        if !fetched.status().is_success() {
+            return Err(format!("音频下载失败：HTTP {}", fetched.status().as_u16()));
+        }
+        let data = fetched.bytes().await.map_err(|e| format!("音频读取失败：{e}"))?;
+        use base64::Engine as _;
+        return Ok(base64::engine::general_purpose::STANDARD.encode(&data));
+    }
+    if err.is_empty() {
+        return Err(format!(
+            "百炼没有返回音频（HTTP {}）：{}",
+            status.as_u16(),
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+    Err(err)
+}
+
+/// 百炼合成的主体：先 48k（声音更透），参数被拒再退 24k；带语气参数失败再退回最小参数。
+async fn aliyun_tts(
+    api_key: String,
+    voice: String,
+    text: String,
+    tone: Option<TtsTone>,
+    host: String,
+    model: String,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err("还没填「API Key」：去百炼控制台建一个，填到 语音设置 → API Key".into());
+    }
+    if voice.trim().is_empty() {
+        return Err(
+            "还没填「音色 ID」：阿里云 CosyVoice v3.5 没有系统音色，要先去百炼控制台「音色复刻」建一个（10~20 秒录音，创建免费），把 voice_id 填进来"
+                .into(),
+        );
+    }
+    let base = aliyun_base(&host)?;
+    let model = {
+        let m = model.trim();
+        if m.is_empty() {
+            ALIYUN_DEFAULT_MODEL.to_string()
+        } else {
+            m.to_string()
+        }
+    };
+    // 合成 + 可能的一次下载，给足 60 秒：超时会把整段丢掉，而丢一段就是整句静音
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+
+    let mut last_err = String::new();
+    for &rate in &[48000u32, 24000u32] {
+        let body = build_aliyun_body(&model, voice.trim(), &text, tone.as_ref(), rate);
+        match aliyun_synthesize(&client, api_key.trim(), &base, &body).await {
+            Ok(audio) => return Ok(audio),
+            Err(e) => {
+                last_err = e;
+                // 只有"采样率不被接受"才值得换 24k 再试一次；Key 错/音色错再试也是白花一次请求
+                let retry = last_err.contains("400")
+                    || last_err.contains("sample_rate")
+                    || last_err.contains("InvalidParameter");
+                if !retry {
+                    break;
+                }
+            }
+        }
+    }
+    // 带语气参数失败（音色不吃指令 / 口令超长 / 参数越界）：宁可这次读得平淡，也不能整段没声音。
+    // 只在"看起来像参数问题"时重试——Key 错/断网重试一次只是白花时间。
+    let param_issue = last_err.contains("400")
+        || last_err.contains("InvalidParameter")
+        || last_err.contains("instruction");
+    if tone.is_some() && param_issue {
+        let body = build_aliyun_body(&model, voice.trim(), &text, None, 24000);
+        if let Ok(audio) = aliyun_synthesize(&client, api_key.trim(), &base, &body).await {
+            log_verbose(&format!("[tts] 百炼带语气参数失败，已退回基础参数：{last_err}"));
+            return Ok(audio);
+        }
+    }
+    Err(last_err)
+}
+
 /// 已经验证可用的采样率（0 = 还没定）。
 ///
 /// 高采样率是"声音更透"的前提，但部分复刻音色只吃 24k；不记住结论的话，
@@ -4550,7 +4858,24 @@ async fn tts_synthesize(
     text: String,
     language: Option<String>,
     tone: Option<TtsTone>,
+    // 语音供应商：缺省/volc = 火山声音复刻（老方案）；aliyun = 阿里云百炼 CosyVoice
+    provider: Option<String>,
+    // 百炼的业务空间 API Host（只有 aliyun 用得到）
+    endpoint: Option<String>,
+    // 百炼的语音模型（只有 aliyun 用得到），例如 cosyvoice-v3.5-flash
+    model: Option<String>,
 ) -> Result<String, String> {
+    if provider.as_deref().unwrap_or("volc") == "aliyun" {
+        return aliyun_tts(
+            api_key,
+            speaker,
+            text,
+            tone,
+            endpoint.unwrap_or_default(),
+            model.unwrap_or_default(),
+        )
+        .await;
+    }
     if speaker.trim().is_empty() {
         return Err("还没填「音色 ID」：语音朗读必须指定一个音色（火山控制台 → 声音复刻 → 音色管理里的 Speaker ID），留空不会出声".into());
     }

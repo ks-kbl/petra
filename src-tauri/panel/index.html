@@ -921,6 +921,28 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
   let commitTimers = {};
   /** 还没发出去的补丁：路径 → 值。页面被关掉/刷新时用它补发一次，避免"刷新后失效" */
   const pendingPatches = new Map();
+  const assistantConnectionPaths = new Set(["assistant.provider", "assistant.model", "assistant.customBaseUrl"]);
+  let assistantConnectionTimer;
+  let assistantConnectionSave = Promise.resolve();
+  function saveAssistantConnection() {
+    clearTimeout(assistantConnectionTimer);
+    const pending = [...pendingPatches].filter(([path]) => assistantConnectionPaths.has(path));
+    if (!pending.length) return assistantConnectionSave;
+    // 先取快照，同批保存。否则端点晚于模型落盘时，会把用户刚填的模型清空。
+    const assistant = Object.fromEntries(pending.map(([path, value]) => [path.split(".")[1], value]));
+    pending.forEach(([path]) => pendingPatches.delete(path));
+    const save = assistantConnectionSave.catch(() => {}).then(() =>
+      api("/api/settings", { method: "POST", body: JSON.stringify({ patch: { assistant } }), keepalive: true })
+    );
+    assistantConnectionSave = save;
+    return save.then(flashSaved).catch(e => {
+      pending.forEach(([path, value]) => {
+        if (!pendingPatches.has(path) && currentValue(path) === value) pendingPatches.set(path, value);
+      });
+      throw e;
+    });
+  }
+
   function commit(path, value, delay) {
     // 本地副本先更新：之后重新渲染/读值都直接是新的
     const parts = path.split(".");
@@ -934,6 +956,13 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
       if (pre) pre.value = composePersonaText() || "（还没填内容）";
     }
     pendingPatches.set(path, value);
+    if (assistantConnectionPaths.has(path)) {
+      clearTimeout(assistantConnectionTimer);
+      assistantConnectionTimer = setTimeout(() => {
+        saveAssistantConnection().catch(e => toast("未生效：" + e.message, "err"));
+      }, delay == null ? 120 : delay);
+      return;
+    }
     clearTimeout(commitTimers[path]);
     commitTimers[path] = setTimeout(async () => {
       const patch = {};
@@ -1213,13 +1242,21 @@ code{font-family:ui-monospace,Consolas,monospace; font-size:12px; background:var
       const wrap = el("div", "btn-row");
       spec.items.forEach((it) => {
         const b = el("button", "btn btn-sm" + (it.primary ? " btn-primary" : ""), it.label);
-        b.onclick = () => {
+        b.onclick = async () => {
           // passKey：把 Key 输入框里**还没保存**的内容一起带过去（常见操作：粘完直接点获取）
           const keyInput = it.passKeyImage ? pendingImageKeyInput : pendingAssistantKeyInput;
           const payload = it.passKey && keyInput
             ? { key: keyInput.value.trim() }
             : it.label;
-          runAction(it.id, payload);
+          if (it.id === "__data:models-fetch") {
+            try {
+              await saveAssistantConnection();
+            } catch (e) {
+              toast("无法保存模型设置：" + e.message, "err");
+              return;
+            }
+          }
+          runAction(it.id, payload, it.label);
         };
         wrap.appendChild(b);
       });

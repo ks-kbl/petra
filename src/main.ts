@@ -2352,11 +2352,16 @@ async function prepareWakeAudio(): Promise<void> {
   for (const text of WAKE_REPLIES) {
     if (localStorage.getItem(wakeCacheKey(voice, text))) continue;
     try {
+      // 供应商要一起带上：用的是用户当前选的那家，不然百炼用户这里会静默失败，
+      // 唤醒时只能退回系统音（听感上就是"换了音色"）。
       const base64 = await invoke<string>("tts_synthesize", {
         apiKey,
         speaker: voice,
         text,
         language: s.assistant.outputLanguage || undefined,
+        provider: s.tts.provider ?? "volc",
+        endpoint: s.tts.aliyunHost ?? "",
+        model: s.tts.aliyunModel ?? "",
       });
       if (base64) localStorage.setItem(wakeCacheKey(voice, text), base64);
     } catch (e) {
@@ -3008,7 +3013,12 @@ function keepDialogFullyVisible(
   dlg.style.top = `${Math.round(pos.top)}px`;
 }
 
-/** 语音设置弹窗 */
+/**
+ * 语音设置弹窗。
+ *
+ * 两个供应商按"按钮切换、只显示当前这套字段"来组织：火山的 Key+Speaker ID 和百炼的
+ * Key+接口地址+模型+voice_id 完全是两套东西，摊在一个页面里只会让人不知道哪个该填。
+ */
 function showTtsDialog(savedKey: string) {
   document.getElementById("tts-dlg")?.remove();
   const dlg = document.createElement("div");
@@ -3016,13 +3026,20 @@ function showTtsDialog(savedKey: string) {
   dlg.setAttribute("data-petra-interactive", "true");
   // 用 width 而不是 min-width：min-width 的优先级高于 max-width，
   // keepDialogFullyVisible 给的上限会被它顶掉，弹窗就还是缩不下来
-  dlg.style.cssText = "position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#2a2a2a;color:#fff;padding:24px;border-radius:12px;z-index:999999;width:320px;box-sizing:border-box;font-size:13px;box-shadow:0 8px 32px rgba(0,0,0,0.6);pointer-events:auto;";
+  dlg.style.cssText = "position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#2a2a2a;color:#fff;padding:24px;border-radius:12px;z-index:999999;width:340px;box-sizing:border-box;font-size:13px;box-shadow:0 8px 32px rgba(0,0,0,0.6);pointer-events:auto;";
+
+  /** 填进 value="" 里要转义引号，否则音色 ID 里带引号会把 HTML 拆坏 */
+  const esc = (v: string) => String(v ?? "").replace(/"/g, "&quot;");
+  const inputStyle = "width:100%;padding:8px;border-radius:6px;border:1px solid #555;background:#333;color:#fff;box-sizing:border-box;margin-bottom:12px;outline:none;font-size:13px;";
+  const labelStyle = "color:#999;margin-bottom:4px;";
+
   dlg.innerHTML = `
-    <div style="font-weight:bold;font-size:16px;margin-bottom:16px;">语音设置</div>
-    <div style="color:#999;margin-bottom:4px;">API Key</div>
-    <input id="tts-k" type="password" value="${savedKey.replace(/"/g,'&quot;')}" style="width:100%;padding:8px;border-radius:6px;border:1px solid #555;background:#333;color:#fff;box-sizing:border-box;margin-bottom:14px;outline:none;">
-    <div style="color:#999;margin-bottom:4px;">音色 ID</div>
-    <input id="tts-s" type="text" value="${settings.tts.speakerId.replace(/"/g,'&quot;')}" style="width:100%;padding:8px;border-radius:6px;border:1px solid #555;background:#333;color:#fff;box-sizing:border-box;margin-bottom:18px;outline:none;">
+    <div style="font-weight:bold;font-size:16px;margin-bottom:12px;">语音设置</div>
+    <div style="display:flex;gap:8px;margin-bottom:14px;">
+      <button id="tts-p-volc" style="flex:1;padding:8px 0;border-radius:6px;cursor:pointer;border:1px solid #555;color:#fff;">火山引擎</button>
+      <button id="tts-p-aliyun" style="flex:1;padding:8px 0;border-radius:6px;cursor:pointer;border:1px solid #555;color:#fff;">阿里云 CosyVoice</button>
+    </div>
+    <div id="tts-fields"></div>
     <div style="display:flex;gap:10px;justify-content:flex-end;">
       <button id="tts-c" style="padding:8px 20px;border-radius:6px;border:none;background:#555;color:#fff;cursor:pointer;">取消</button>
       <button id="tts-ok" style="padding:8px 20px;border-radius:6px;border:none;background:#5a9;color:#fff;cursor:pointer;">保存</button>
@@ -3030,18 +3047,117 @@ function showTtsDialog(savedKey: string) {
   `;
   document.body.appendChild(dlg);
   keepDialogFullyVisible(dlg);
+
+  let provider: "volc" | "aliyun" = settings.tts.provider === "aliyun" ? "aliyun" : "volc";
+  // 四个草稿值：切供应商时来回点不能把已填的内容弄丢，但 Key 只留在内存里
+  // （settings.tts.apiKey 那个字段从来不留明文，Key 一律交给 Rust 存）
+  let draftKey = savedKey;
+  let draftSpeaker = settings.tts.speakerId ?? "";
+  let draftHost = settings.tts.aliyunHost ?? "";
+  let draftModel = settings.tts.aliyunModel || "cosyvoice-v3.5-flash";
+
+  const fields = dlg.querySelector("#tts-fields") as HTMLElement;
+  const tabVolc = dlg.querySelector("#tts-p-volc") as HTMLButtonElement;
+  const tabAli = dlg.querySelector("#tts-p-aliyun") as HTMLButtonElement;
+
+  const paintTabs = () => {
+    const on = "#5a9";
+    const off = "#333";
+    tabVolc.style.background = provider === "volc" ? on : off;
+    tabVolc.style.borderColor = provider === "volc" ? on : "#555";
+    tabAli.style.background = provider === "aliyun" ? on : off;
+    tabAli.style.borderColor = provider === "aliyun" ? on : "#555";
+  };
+
+  const renderFields = () => {
+    if (provider === "volc") {
+      fields.innerHTML = `
+        <div style="${labelStyle}">API Key（火山引擎）</div>
+        <input id="tts-k" type="password" value="${esc(draftKey)}" style="${inputStyle}">
+        <div style="${labelStyle}">音色 ID（Speaker ID）</div>
+        <input id="tts-s" type="text" value="${esc(draftSpeaker)}" style="${inputStyle}">
+        <div style="color:#888;font-size:11.5px;line-height:1.55;">音色要在火山控制台「声音复刻」里建好再粘过来；留空不会出声。</div>
+      `;
+      return;
+    }
+    const opt = (v: string, label: string) =>
+      `<option value="${v}"${draftModel === v ? " selected" : ""}>${label}</option>`;
+    fields.innerHTML = `
+      <div style="${labelStyle}">API Key（阿里云百炼）</div>
+      <input id="tts-k" type="password" placeholder="sk-..." value="${esc(draftKey)}" style="${inputStyle}">
+      <div style="${labelStyle}">接口地址（百炼控制台的 API Host）</div>
+      <input id="tts-host" type="text" placeholder="https://xxx.cn-beijing.maas.aliyuncs.com" value="${esc(draftHost)}" style="${inputStyle}">
+      <div style="${labelStyle}">模型</div>
+      <select id="tts-model" style="${inputStyle}">
+        ${opt("cosyvoice-v3.5-flash", "cosyvoice-v3.5-flash（推荐）")}
+        ${opt("cosyvoice-v3.5-plus", "cosyvoice-v3.5-plus（更细腻，价高一倍）")}
+        ${opt("cosyvoice-v3-flash", "cosyvoice-v3-flash（有系统音色）")}
+      </select>
+      <div style="${labelStyle}">音色 ID（voice_id）</div>
+      <input id="tts-s" type="text" placeholder="cosyvoice-v3.5-flash-xxxx" value="${esc(draftSpeaker)}" style="${inputStyle}">
+      <div style="color:#888;font-size:11.5px;line-height:1.55;">
+        接口地址和 Key 都在百炼控制台拿。v3.5 没有系统音色，要先去「音色复刻」建一个
+        （传一段 10~20 秒录音，创建免费）；它只认创建时绑定的模型，换模型要重做一个。
+      </div>
+    `;
+  };
+
+  /** 把当前这一屏填的内容收进草稿（切供应商 / 保存前都要先收一次） */
+  const absorb = () => {
+    const k = dlg.querySelector("#tts-k") as HTMLInputElement | null;
+    if (k) draftKey = k.value.trim();
+    const s = dlg.querySelector("#tts-s") as HTMLInputElement | null;
+    if (s) draftSpeaker = s.value.trim();
+    const h = dlg.querySelector("#tts-host") as HTMLInputElement | null;
+    if (h) draftHost = h.value.trim();
+    const m = dlg.querySelector("#tts-model") as HTMLSelectElement | null;
+    if (m) draftModel = m.value;
+  };
+
+  const pick = (next: "volc" | "aliyun") => {
+    if (next === provider) return;
+    absorb();
+    provider = next;
+    paintTabs();
+    renderFields();
+  };
+
+  paintTabs();
+  renderFields();
+  tabVolc.onclick = () => pick("volc");
+  tabAli.onclick = () => pick("aliyun");
+
   const close = () => { dlg.remove(); };
   (dlg.querySelector("#tts-c") as HTMLElement).onclick = close;
   (dlg.querySelector("#tts-ok") as HTMLElement).onclick = async () => {
-    const k = (dlg.querySelector("#tts-k") as HTMLInputElement).value.trim();
-    const s = (dlg.querySelector("#tts-s") as HTMLInputElement).value.trim();
-    await invoke("set_tts_key", { apiKey: k }).catch(() => {});
-    settings.tts.speakerId = s;
+    absorb();
+    // 百炼这三项缺一个都必定不出声，保存时就点出来，别等用户去听"没声音"再猜
+    if (provider === "aliyun") {
+      const missing: string[] = [];
+      if (!draftKey) missing.push("API Key");
+      if (!draftHost) missing.push("接口地址");
+      if (!draftSpeaker) missing.push("音色 ID");
+      if (missing.length) {
+        toast(`阿里云 CosyVoice 还差：${missing.join("、")}`, "warn");
+        return;
+      }
+    }
+    settings.tts.provider = provider;
+    settings.tts.speakerId = draftSpeaker;
+    if (provider === "aliyun") {
+      settings.tts.aliyunHost = draftHost;
+      settings.tts.aliyunModel = draftModel;
+    }
+    await invoke("set_tts_key", { apiKey: draftKey }).catch(() => {});
     saveSettings(settings);
-    ttsApiKey = k;
-    ttsPlayer.setConfig(settings.tts.enabled, k, s, settings.assistant.outputLanguage ?? "");
+    ttsApiKey = draftKey;
+    ttsPlayer.setConfig(settings.tts.enabled, draftKey, draftSpeaker, settings.assistant.outputLanguage ?? "");
     close();
-    toast("语音设置已保存");
+    toast(
+      provider === "aliyun"
+        ? "已切到阿里云 CosyVoice，点「测试语音」听一下"
+        : "语音设置已保存",
+    );
   };
 }
 
@@ -3472,7 +3588,16 @@ function buildMenu(engine: BehaviorEngine, opts?: { ignoreIdle?: boolean }): Men
         // 音色 ID 是必填项：留空时播放器会直接静默返回，用户只会看到"没声音"，
         // 所以在点试听这一步就把原因说清楚，别让他去猜
         if (!(settings.tts.speakerId ?? "").trim()) {
-          toast("还没填「音色 ID」：打开控制面板 → 语音 → 音色 ID，填火山控制台里复刻出来的那个", "warn");
+          toast(
+            settings.tts.provider === "aliyun"
+              ? "还没填「音色 ID」：右键 → 语音设置 → 阿里云 CosyVoice，填百炼控制台「音色复刻」里拿到的 voice_id"
+              : "还没填「音色 ID」：右键 → 语音设置，填火山控制台里复刻出来的那个",
+            "warn",
+          );
+          return;
+        }
+        if (settings.tts.provider === "aliyun" && !(settings.tts.aliyunHost ?? "").trim()) {
+          toast("还没填「接口地址」：右键 → 语音设置 → 阿里云 CosyVoice，粘贴百炼控制台里的 API Host", "warn");
           return;
         }
         const lang = settings.assistant.outputLanguage ?? "";
@@ -4062,14 +4187,14 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   }
   const assistantPatch = patch.assistant as Record<string, unknown> | undefined;
   if (assistantPatch) {
+    if (settings.assistant.provider === "custom") {
+      settings.assistant.customBaseUrl = normalizeOpenAIBase(settings.assistant.customBaseUrl);
+    }
     if (settings.assistant.provider !== previousAssistant.provider ||
         settings.assistant.customBaseUrl !== previousAssistant.customBaseUrl) {
       settings.assistant.activePresetId = "";
       panelAssistantModels = [];
       if (!("model" in assistantPatch)) settings.assistant.model = "";
-    }
-    if (settings.assistant.provider === "custom") {
-      settings.assistant.customBaseUrl = normalizeOpenAIBase(settings.assistant.customBaseUrl);
     }
     const active = settings.assistant.presets.find(p => p.id === settings.assistant.activePresetId);
     if (active) active.model = settings.assistant.model;
@@ -6210,9 +6335,6 @@ async function toggleAssistantSettings() {
       }
     });
 
-    // 「测试连接」：只验证 端点 + Key + 网络 是否通，不填充模型列表。
-    // 之所以单独做一个：用户切供应商后最常见的困惑就是"到底通没通"——
-    // 自动获取模型失败时看不出是 Key 错、端点错还是网络错。
     const testBtn = document.createElement("button");
     testBtn.className = "as-btn";
     testBtn.textContent = "测试连接";
@@ -6220,47 +6342,17 @@ async function toggleAssistantSettings() {
       testBtn.disabled = true;
       testBtn.textContent = "测试中…";
       try {
-        const isCustom = (provider.value as string) === "custom";
-        const base = isCustom ? normalizeOpenAIBase(baseUrl.value) : baseUrl.value.trim();
-        let listError = "";
-        try {
-          const models = await listModels(
-            provider.value as AssistantProvider,
-            key.value.trim(),
-            base,
-          );
-          if (models.length) {
-            toast(
-              `连接成功：${PROVIDERS[provider.value as keyof typeof PROVIDERS].label} 可用模型 ${models.length} 个`,
-              "info",
-            );
-            return;
-          }
-          listError = "端点没有返回模型列表";
-        } catch (e: unknown) {
-          listError = e instanceof Error ? e.message : String(e);
-        }
-        // 很多中转站不实现 /models，但 /chat/completions 正常。列表失败时再用
-        // 一次最小的真实对话请求验证，避免把"能用的端点"误判成"连接失败"。
-        try {
-          const probed = await probeChatConnection(
-            provider.value as AssistantProvider,
-            key.value.trim(),
-            model.value.trim(),
-            isCustom ? base : baseUrl.value.trim(),
-          );
-          toast(`连接成功：端点可对话（模型：${probed.model}）${listError ? "；但未返回模型列表" : ""}`, "info");
-        } catch (chatErr: unknown) {
-          const detail = chatErr instanceof Error ? chatErr.message : String(chatErr);
-          toast(`连接失败：${detail}${listError ? `（模型列表：${listError}）` : ""}`, "warn");
-        }
+        const probed = await probeChatConnection(
+          provider.value as AssistantProvider, key.value.trim(), model.value.trim(), baseUrl.value.trim(),
+        );
+        toast(`连接成功：模型 ${probed.model} 可对话`, "info");
+      } catch (e: unknown) {
+        toast(`连接失败：${e instanceof Error ? e.message : String(e)}`, "warn");
       } finally {
         testBtn.disabled = false;
         testBtn.textContent = "测试连接";
       }
     });
-    // 两个按钮同属"验证接入配置"：自动获取模型会填充上面的模型列表，
-    // 测试连接只验证端点 + Key + 网络。并成一行靠右，省一行高度。
     const apiBtnRow = document.createElement("div");
     apiBtnRow.className = "as-set-btns";
     apiBtnRow.append(fetchBtn, testBtn);

@@ -282,6 +282,24 @@ export interface Settings {
     apiKey: string;
     speakerId: string;
     /**
+     * 语音供应商：`volc` = 火山声音复刻（老方案，默认），
+     * `aliyun` = 阿里云百炼 CosyVoice。
+     *
+     * 两家的参数体系不一样：火山的 speech_rate 是"偏移量"、情绪走 cot 标签 + context_texts；
+     * 百炼的 rate 是"倍率"、情绪走 instruction 自然语言口令。所以必须显式分开，不能靠猜。
+     */
+    provider?: "volc" | "aliyun";
+    /**
+     * 百炼的「接口地址 / API Host」。
+     *
+     * 百炼的语音接口域名里带业务空间 ID（`https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com`），
+     * 老的 dashscope.aliyuncs.com 从 2026-09-30 起不再支持新特性，v3.5 只能走新域名，
+     * 所以这一项只能让用户从控制台复制。
+     */
+    aliyunHost?: string;
+    /** 百炼的语音模型，默认 cosyvoice-v3.5-flash（v3.5 没有系统音色，音色要先复刻） */
+    aliyunModel?: string;
+    /**
      * 增强语气（唯一对用户开放的开关）。
      *
      * 打开后用火山「声音复刻 2.0」的表现力增强版，**语气细节全部由 AI 自己决定**：
@@ -413,6 +431,9 @@ const DEFAULTS: Settings = {
     enabled: false,
     apiKey: "",
     speakerId: "",
+    provider: "volc",
+    aliyunHost: "",
+    aliyunModel: "cosyvoice-v3.5-flash",
     enhanced: false,
   },
   asr: {
