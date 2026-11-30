@@ -186,6 +186,14 @@ export interface AssistantSettings {
   shortcut: string;
   /** AI 输出语言（explicit_language 代码），空=自动 */
   outputLanguage: string;
+  /**
+   * 回复前的"先想一下"档位（用户原话：「不需要秒回复，可以让模型多思考一会再回复，
+   * 不然速度快了，但是回复的跟个傻子一样」）。
+   *
+   * off：直接回；brief：先用一次便宜的非流式请求列两三句要点，再正式回；
+   * deep：要点之后还要求它自己挑一个更好的角度。代价是多一次请求、多 1~3 秒。
+   */
+  thinkMode?: "off" | "brief" | "deep";
 }
 
 export interface DiarySettings {
@@ -300,6 +308,30 @@ export interface Settings {
     /** 百炼的语音模型，默认 cosyvoice-v3.5-flash（v3.5 没有系统音色，音色要先复刻） */
     aliyunModel?: string;
     /**
+     * 音色 ID 按供应商各记一份：火山是 Speaker ID、百炼是 voice_id，两家不通用。
+     * `speakerId` 始终是"当前这家在用的那个"，切供应商时从这份里取回，避免互相覆盖。
+     */
+    speakerIds?: { volc?: string; aliyun?: string };
+    /**
+     * 气泡文字跟语音同步（默认开）。
+     *
+     * 开：文字按朗读节奏逐字出现，念到哪儿看到哪儿；关：回到"文字先流式全出来"的旧行为。
+     * 属于表现类参数，只给这一个总开关，具体节奏由播放时的音频时长决定。
+     */
+    syncBubble?: boolean;
+    /**
+     * 按标点插入显式换气停顿（百炼 SSML 的 `<break>`，默认开）。
+     *
+     * 标点只说"这儿断一下"，停多久模型自己发挥，长句容易一口气念完；
+     * 这条把"该喘气"的位置和时长钉死。失败会自动退回纯文本，不会没声音。
+     */
+    ssmlBreath?: boolean;
+    /**
+     * 说方言时，在气泡下面显示一行普通话对照（只显示、不朗读，默认开）。
+     * 方言的词用户不一定听得懂，这行是给他"看"的；不进历史、不送去合成。
+     */
+    dialectGloss?: boolean;
+    /**
      * 增强语气（唯一对用户开放的开关）。
      *
      * 打开后用火山「声音复刻 2.0」的表现力增强版，**语气细节全部由 AI 自己决定**：
@@ -409,6 +441,7 @@ const DEFAULTS: Settings = {
     voiceShortcut: "",
     imageModel: "",
     outputLanguage: "",
+    thinkMode: "brief",
   },
   diary: {
     enabled: true,
@@ -434,6 +467,9 @@ const DEFAULTS: Settings = {
     provider: "volc",
     aliyunHost: "",
     aliyunModel: "cosyvoice-v3.5-flash",
+    syncBubble: true,
+    ssmlBreath: true,
+    dialectGloss: true,
     enhanced: false,
   },
   asr: {

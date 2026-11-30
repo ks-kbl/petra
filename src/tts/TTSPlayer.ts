@@ -18,9 +18,11 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { loadSettings } from "../utils/settings";
+import { dialectOf, ttsDialectInstruction } from "../utils/outputLanguage";
+import { factorForMark, parseProsodyMarks, windowForMark, type ProsodyMark } from "./prosodyMarks";
 import { holdWake, releaseWake } from "../audio/wakeGate";
 import { takeSpeechSegment, flushSpeechSegment, speechLimits, type SpeechBoundary } from "./sentenceSplit";
-import { stretchFillerInChannels, fillerStretchFor, isBareFiller, interjectionFor, lowpass } from "./prosody";
+import { stretchFillerInChannels, fillerStretchFor, isBareFiller, interjectionFor, lowpass, estimatePeriod, stretchVoiced, spliceStretched } from "./prosody";
 
 interface QueueItem {
   text: string;
@@ -43,6 +45,10 @@ interface QueueItem {
    * 后面几段可能已经入队了，模型看到的"上一句"会是它自己。
    */
   context: string[];
+  /** AI 标的"该拖/该重"的部位（已剥掉标记的正文照常显示） */
+  marks?: ProsodyMark[];
+  /** 字级时间戳（百炼流式才有）：哪个字在哪个毫秒，逐字编辑的前提 */
+  words?: { text: string; beginMs: number; endMs: number }[];
 }
 
 /** 句末标点：只有这些结尾才值得留一个自然停顿 */
@@ -202,10 +208,17 @@ const COSY_INSTRUCTION: Record<string, string> = {
  *    直接对传的话 +6 会变成 6 倍速，所以统一除以 100 再取两位小数；
  * ② 情绪口令只跟「增强语气」开关走：关着就只调语速，不擅自替用户演。
  */
-export function cosyTone(emotion: string, moodRate: number, enhanced: boolean): TtsTonePayload {
+export function cosyTone(
+  emotion: string,
+  moodRate: number,
+  enhanced: boolean,
+  dialectRate = 1,
+): TtsTonePayload {
   const emo = EMOTION_TONE[emotion] ? emotion : "neutral";
   const voice = EMOTION_VOICE[emo] ?? EMOTION_VOICE.neutral;
-  const raw = Math.max(-16, Math.min(16, voice.rate + (moodRate || 0)));
+  // 方言本身的快慢也是语气的一部分（东北话快、云南话慢），先叠上去再夹范围
+  const base = (voice.rate + (moodRate || 0)) * (dialectRate > 0 ? dialectRate : 1);
+  const raw = Math.max(-16, Math.min(16, base));
   const tone: TtsTonePayload = { rate: Math.round((1 + raw / 100) * 100) / 100 };
   if (enhanced) tone.instruction = COSY_INSTRUCTION[emo] ?? COSY_INSTRUCTION.neutral;
   return tone;
@@ -380,6 +393,12 @@ class TTSPlayer {
    * 如果注册的时候已经不在播、队列也空了（短回复在气泡挂回调之前就播完了），
    * 直接回调一次 —— 否则调用方只能等 120 秒兜底，气泡会一直赖在屏幕上。
    */
+  /** 某一段音频**真正开始播**时回调（文字跟声音同步显示用）。 */
+  private segmentStartCb: ((text: string, durationMs: number) => void) | null = null;
+  onSegmentStart(cb: (text: string, durationMs: number) => void) {
+    this.segmentStartCb = cb;
+  }
+
   onIdle(cb: () => void) {
     if (!this.isSpeaking() && this.queue.length === 0) { cb(); return; }
     this.idleCallbacks.push(cb);
@@ -457,6 +476,29 @@ class TTSPlayer {
     this.speakerId = speakerId;
     this.language = language;
     if (!enabled) this.stop();
+    // 传进来的 Key 可能是"上一家供应商"的（Key 现在按供应商分槽存），
+    // 这里按当前供应商再确认一次 —— 以前每个调用点各自去取 Key，漏一个就整段静音。
+    void this.resolveKey().catch(() => {});
+  }
+
+  /**
+   * 按**当前供应商**取语音 Key（带缓存）。
+   *
+   * 为什么放在播放器里：Key 有火山的和百炼的两把，以前每个调用点都得自己
+   * `invoke("get_tts_key")` 并记住带上 provider —— 漏一个（比如主聊天那条路）
+   * 就会拿到空 Key，然后在 pushDelta 里静默 return：气泡演完、一个字都没念。
+   */
+  private keyCache = new Map<string, string>();
+  private async resolveKey(): Promise<string> {
+    const provider = (loadSettings().tts.provider ?? "volc") === "aliyun" ? "aliyun" : "volc";
+    const cached = this.keyCache.get(provider);
+    if (cached) return cached;
+    const key = await invoke<string>("get_tts_key", { provider }).catch(() => "");
+    if (key) {
+      this.keyCache.set(provider, key);
+      this.apiKey = key;
+    }
+    return key;
   }
 
   /**
@@ -477,7 +519,7 @@ class TTSPlayer {
   }
 
   pushDelta(delta: string) {
-    if (!this.enabled || !this.apiKey || !this.speakerId) return;
+    // 不再用 apiKey 做守卫：Key 是异步按供应商取的，拿它当门禁会让"还没取到"变成永久静音；\n    // 真没 Key 时由 preload 里明确报错。\n    if (!this.enabled || !this.speakerId) return;
     if (this.stopped) return;
     this.buffer += delta;
     // 遇到翻译分隔符，只读前面的外文原文
@@ -490,7 +532,13 @@ class TTSPlayer {
     // 为什么必须变长：每句单独合成 = 每句重新起调、句间没有连读，这正是"像朗读"的根因。
     // 单换行也不再断句（softNewline），只有空行（段落）才真的切。
     let seg: { segment: string; rest: string; boundary: SpeechBoundary } | null = null;
-    while ((seg = takeSpeechSegment(this.buffer, speechLimits(this.spokenSegments)))) {
+    // 方言说得更碎：把每段的字数上限压下来，让"一句一个意思"真的落到分段上，
+    // 否则模型给了短句、播放器又拼回长段，听起来还是一口气念完。
+    const limits = speechLimits(this.spokenSegments);
+    if (dialectOf(loadSettings().assistant.outputLanguage ?? "")) {
+      // 90 而不是 60：切得越碎，段与段之间的"人工接缝"越多，听着就一顿一顿；\n      // 短句的感觉交给提示词，播放器这边只做"别拼成一整段"的兜底。\n      limits.maxChars = Math.min(limits.maxChars ?? 140, 90);
+    }
+    while ((seg = takeSpeechSegment(this.buffer, limits))) {
       this.buffer = seg.rest;
       // 单独一声「嗯……」先收着，等后面那句一起送：两次独立起调会变成两声"嗯"。
       // 注意是"收着继续等"，不是"原地不动"——原地不动会让整条回复等到流结束才开口。
@@ -549,10 +597,15 @@ class TTSPlayer {
   }
 
   private enqueue(text: string, boundary?: SpeechBoundary) {
-    const original = text.trim();
+    // AI 用 [拖]词[/拖]、[重]词[/重] 标出"这段该拖/该重"；标记本身不念也不显示
+    const parsedMark = parseProsodyMarks(text);
+    const original = parsedMark.plain.trim();
     // 有切分理由就按理由给停顿，没有（收尾的最后一小段）才回头按标点猜
     let pause = boundary ? pauseForBoundary(boundary) : pauseAfterSegment(original);
-    let clean = sanitizeSpeechText(text);
+    // 方言有自己的语速节奏：话密的（东北、上海）停顿收短，话慢的（云南、甘肃）放开一点
+    const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
+    if (dialectSpec) pause *= dialectSpec.pause;
+    let clean = sanitizeSpeechText(parsedMark.plain);
     // 补一个句末标点：没有收尾标点时 TTS 的语调会"悬着"，听起来就是断在半句上
     if (clean && !/[。！？!?…]$/.test(clean)) clean += "。";
     if (!clean || clean.length < 2) return;
@@ -572,6 +625,7 @@ class TTSPlayer {
       pause,
       // 前两段的原文作为语气上下文（不含自己）
       context: this.recentTexts.slice(-2),
+      marks: parsedMark.marks.length ? parsedMark.marks : undefined,
     };
     this.spokenSegments++;
     this.recentTexts.push(clean);
@@ -618,7 +672,13 @@ class TTSPlayer {
     // 阿里云 CosyVoice 是另一套参数体系，在这里就分叉：火山的 cot 标签 / context_texts /
     // 表现力模型一旦漏到百炼那边，轻则被当噪声、重则整次请求被判参数错。
     if ((t.provider ?? "volc") === "aliyun") {
-      return { text, tone: cosyTone(emo, this.moodTone.rate, Boolean(t.enhanced)) };
+      const dialectSpec = dialectOf(loadSettings().assistant.outputLanguage ?? "");
+      const tone = cosyTone(emo, this.moodTone.rate, Boolean(t.enhanced), dialectSpec?.rate ?? 1);
+      // 方言是用户在设置里选的，不是 AI 演出来的，所以**不受「增强语气」开关限制**：
+      // 选四川话就得念成四川话，否则文字是方言、声音是普通话，很出戏。
+      const dialect = ttsDialectInstruction(loadSettings().assistant.outputLanguage ?? "");
+      if (dialect) tone.instruction = `${dialect}${tone.instruction ?? ""}`;
+      return { text, tone };
     }
     // 语速/音调这两项**和"增强语气"开关无关**：它们是 audio_params 里的标准字段，
     // 标准模型也吃。以前整段被 enhanced 开关挡住，于是"没开增强语气"的人永远听不出
@@ -666,8 +726,16 @@ class TTSPlayer {
       // 供应商相关参数每句现读：用户在设置里切了供应商，下一句就该走新的，
       // 不用等重启（火山的 speakerId / 百炼的 voice_id 都塞在同一个字段里）。
       const ttsCfg = loadSettings().tts;
-      const base64 = await invoke<string>("tts_synthesize", {
-        apiKey: this.apiKey,
+      // 现取一次（缓存里没有才发 IPC）：换供应商后自动换成那一家的 Key
+      const voiceKey = (await this.resolveKey()) || this.apiKey;
+      if (!voiceKey) {
+        console.warn("[TTS] 没有语音 Key：语音设置里还没填这一家的 Key，这次不合成");
+        item.ready = true;
+        this.pump();
+        return;
+      }
+      const reply = await invoke<string | { audio: string; words?: { text: string; beginMs: number; endMs: number }[] }>("tts_synthesize", {
+        apiKey: voiceKey,
         speaker: this.speakerId,
         text: speakText,
         language: this.testPlayback ? "zh-cn" : this.language || undefined,
@@ -675,7 +743,17 @@ class TTSPlayer {
         provider: ttsCfg.provider ?? "volc",
         endpoint: ttsCfg.aliyunHost ?? "",
         model: ttsCfg.aliyunModel ?? "",
+        // 标点处插换气停顿（只有百炼吃这个；失败会自动退回纯文本）
+        ssml: ttsCfg.ssmlBreath !== false,
       });
+      // 兼容两种返回：新的是 { audio, words }，旧的/测试里是纯 base64 字符串
+      const base64 = typeof reply === "string" ? reply : (reply?.audio ?? "");
+      if (typeof reply === "object" && reply?.words?.length) {
+        item.words = reply.words;
+        const first = reply.words[0];
+        const last = reply.words[reply.words.length - 1];
+        this.prosodyLog(`words=${reply.words.length} 首字${first.beginMs}-${first.endMs}ms 末字${last.beginMs}-${last.endMs}ms`);
+      }
       // 这期间用户已经发了新消息/关了语音：这段音频已经没人要了，别往新一轮的队列里塞
       if (gen !== this.generation) return;
       const binary = atob(base64);
@@ -701,6 +779,8 @@ class TTSPlayer {
           } else {
             this.applyMoodTilt(item);
             this.applyFillerStretch(item);
+            // AI 标的"该拖/该重"的字：按字级时间戳精确改，不改的地方一个采样都不碰
+            this.applyMarkedProsody(item);
           }
         } catch (e) {
           if (gen !== this.generation) return;
@@ -829,6 +909,46 @@ class TTSPlayer {
     }
   }
 
+  /**
+   * 按 AI 标的部位做"逐字编辑"：把那段字的毫秒窗口换成拉伸后的音频。
+   *
+   * 这就是"AI 决定 + DSP 执行"的分工：模型只说"哪个词要拖/要重"，毫秒和倍数由这里定。
+   * 任何一个标记定位失败就跳过它，不影响整句正常播出。
+   */
+  private applyMarkedProsody(item: QueueItem) {
+    const d = item.decoded;
+    const ctx = this.ctx;
+    if (!d || !ctx || !item.words?.length || !item.marks?.length) return;
+    if (!(this.testPlayback?.prosody ?? this.prosodyEnabled)) return;
+    const sr = d.buffer.sampleRate;
+    let channels: Float32Array[] = [];
+    for (let c = 0; c < d.buffer.numberOfChannels; c++) channels.push(d.buffer.getChannelData(c).slice());
+    if (!channels.length) return;
+    let applied = 0;
+    try {
+      for (const mark of item.marks) {
+        const win = windowForMark(item.words, mark.text);
+        if (!win) { this.prosodyLog(`mark skip(no-window) ${mark.kind}:${mark.text.slice(0, 6)}`); continue; }
+        const start = Math.max(0, Math.round((win.startMs / 1000) * sr));
+        const end = Math.min(channels[0].length, Math.round((win.endMs / 1000) * sr));
+        if (end - start < Math.round(sr * 0.06)) { this.prosodyLog(`mark skip(too-short) ${mark.text.slice(0, 6)}`); continue; }
+        const period = estimatePeriod(channels[0].subarray(start, end), sr) ?? Math.max(2, Math.round(sr / 200));
+        const factor = factorForMark(mark.kind);
+        const stretched = stretchVoiced(channels, sr, start, end, factor, period);
+        channels = spliceStretched(channels, { start, end }, stretched, sr, mark.kind === "stretch");
+        applied++;
+        this.prosodyLog(`mark ${mark.kind}「${mark.text.slice(0, 6)}」${win.startMs}-${win.endMs}ms x${factor}`);
+      }
+    } catch (e) {
+      console.warn("[TTS] prosody mark failed:", e);
+      return; // 出错就整段不动，保持原声
+    }
+    if (!applied) return;
+    const buf = ctx.createBuffer(channels.length, channels[0].length, sr);
+    channels.forEach((ch, i) => buf.getChannelData(i).set(ch));
+    item.decoded = { buffer: buf, offset: 0, duration: buf.length / sr };
+  }
+
   private pump() {
     if (!this.enabled) return;
     if (this.ensureContext() && !this.decodeBroken) this.pumpWebAudio();
@@ -878,6 +998,7 @@ class TTSPlayer {
       this.speaking = true;
       this.setWakePaused(true);
       this.scheduled.add(src);
+      this.segmentStartCb?.(next.text, dur * 1000);
       const done = () => {
         this.scheduled.delete(src);
         try { local.disconnect(); } catch { /* 忽略 */ }
@@ -936,6 +1057,11 @@ class TTSPlayer {
     };
     audio.onended = done;
     audio.onerror = failed;
+    // 时长拿不到就按字数估（中文约 4~5 字/秒），只影响逐字显示的节奏
+    const guessMs = Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration * 1000
+      : Math.max(600, next.text.length * 220);
+    this.segmentStartCb?.(next.text, guessMs);
     audio.play().catch(failed);
   }
 

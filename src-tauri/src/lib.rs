@@ -2214,30 +2214,41 @@ fn api_key_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         .join("api_key.bin"))
 }
 
+/// 语音 Key 的槽位：火山和阿里云是两家账号，各自的 Key 必须分开存。
+///
+/// 以前只有一个 tts_key.bin：用户在面板里切到百炼，那一格立刻显示「已配置」——
+/// 因为读到的其实是火山的 Key；反过来填了百炼的 Key 又会把火山的冲掉。
+fn tts_key_slot(provider: &str) -> &'static str {
+    if provider.trim() == "aliyun" { "aliyun" } else { "volc" }
+}
+
 #[cfg(windows)]
-fn tts_key_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+fn tts_key_path(app: &AppHandle, provider: &str) -> Result<std::path::PathBuf, String> {
+    // 老用户只存过 tts_key.bin（火山），所以 volc 槽继续用它，不迁移也不丢
+    let name = if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun.bin" } else { "tts_key.bin" };
     Ok(app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
-        .join("tts_key.bin"))
+        .join(name))
 }
 
 #[cfg(windows)]
 #[tauri::command]
-fn set_tts_key(app: AppHandle, api_key: String) -> Result<(), String> {
+fn set_tts_key(app: AppHandle, api_key: String, provider: Option<String>) -> Result<(), String> {
+    let path = tts_key_path(&app, provider.as_deref().unwrap_or(""))?;
     if api_key.is_empty() {
-        let _ = std::fs::remove_file(tts_key_path(&app)?);
+        let _ = std::fs::remove_file(path);
         return Ok(());
     }
     let enc = dpapi_protect(api_key.as_bytes())?;
-    std::fs::write(tts_key_path(&app)?, enc).map_err(|e| e.to_string())
+    std::fs::write(path, enc).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
 #[tauri::command]
-fn get_tts_key(app: AppHandle) -> Result<String, String> {
-    let path = tts_key_path(&app)?;
+fn get_tts_key(app: AppHandle, provider: Option<String>) -> Result<String, String> {
+    let path = tts_key_path(&app, provider.as_deref().unwrap_or(""))?;
     let enc = std::fs::read(&path).map_err(|_| "".to_string())?;
     if enc.is_empty() { return Ok("".to_string()); }
     let dec = dpapi_unprotect(&enc)?;
@@ -2408,9 +2419,16 @@ const KEYCHAIN_ACCOUNT: &str = "petra";
 #[cfg(target_os = "macos")]
 const TTS_KEYCHAIN_SERVICE: &str = "com.wumiu.petra.ttskey";
 
+/// TTS 在钥匙串里的账户名：火山/百炼各一条，互不覆盖
+#[cfg(target_os = "macos")]
+fn tts_secret_account(provider: &str) -> &'static str {
+    if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" }
+}
+
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn set_tts_key(api_key: String) -> Result<(), String> {
+fn set_tts_key(api_key: String, provider: Option<String>) -> Result<(), String> {
+    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
     // 与聊天密钥一致：参数直接传给 security，不经过 shell，也不记录密钥。
     // 空字符串保存为空值，表示用户已清除 TTS 密钥。
     let status = hidden_command("/usr/bin/security")
@@ -2418,7 +2436,7 @@ fn set_tts_key(api_key: String) -> Result<(), String> {
             "add-generic-password",
             "-U",
             "-a",
-            KEYCHAIN_ACCOUNT,
+            account,
             "-s",
             TTS_KEYCHAIN_SERVICE,
             "-w",
@@ -2438,12 +2456,13 @@ fn set_tts_key(api_key: String) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn get_tts_key() -> Result<String, String> {
+fn get_tts_key(provider: Option<String>) -> Result<String, String> {
+    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
     let out = hidden_command("/usr/bin/security")
         .args([
             "find-generic-password",
             "-a",
-            KEYCHAIN_ACCOUNT,
+            account,
             "-s",
             TTS_KEYCHAIN_SERVICE,
             "-w",
@@ -2643,8 +2662,9 @@ fn linux_asr_key_file() -> Result<std::path::PathBuf, String> {
 
 /// TTS 密钥的降级落盘位置：~/.config/petra/tts_key（同样 600 权限）。
 #[cfg(target_os = "linux")]
-fn linux_tts_key_file() -> Result<std::path::PathBuf, String> {
-    linux_key_file("tts_key")
+fn linux_tts_key_file(provider: &str) -> Result<std::path::PathBuf, String> {
+    // 火山沿用老文件名，百炼单独一个，两边互不覆盖
+    linux_key_file(if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" })
 }
 
 /// 从 Secret Service 读密码：键不存在、keyring 没运行、secret-tool 没装都返回 None。
@@ -2782,7 +2802,9 @@ fn get_asr_key(app: AppHandle) -> Result<String, String> {
 
 /// TTS 密钥的 Secret Service 账户名（与 api_key / asr_key 分开存，互不覆盖）。
 #[cfg(target_os = "linux")]
-const TTS_SECRET_ACCOUNT: &str = "tts_key";
+fn tts_secret_account(provider: &str) -> &'static str {
+    if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" }
+}
 
 /// 存 TTS 密钥（Linux）：优先 Secret Service，失败落 600 权限文件。
 ///
@@ -2791,17 +2813,18 @@ const TTS_SECRET_ACCOUNT: &str = "tts_key";
 /// 只有真正在 Linux 上编译才会暴露，所以一直没被发现。
 #[cfg(target_os = "linux")]
 #[tauri::command]
-fn set_tts_key(_app: AppHandle, api_key: String) -> Result<(), String> {
-    let path = linux_tts_key_file()?;
+fn set_tts_key(_app: AppHandle, api_key: String, provider: Option<String>) -> Result<(), String> {
+    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
+    let path = linux_tts_key_file(provider.as_deref().unwrap_or(""))?;
     if api_key.is_empty() {
         // 清空时必须**无条件**删掉降级文件：secret_tool_lookup_for 会把空值过滤成 None，
         // 于是 get_tts_key 会回落读这个文件，把刚清掉的旧 Key 又"复活"出来
         // （以前只在 keyring 写入失败时才删）。
-        let _ = secret_tool_store_for(TTS_SECRET_ACCOUNT, "Petra TTS Key", "");
+        let _ = secret_tool_store_for(account, "Petra TTS Key", "");
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    if secret_tool_store_for(TTS_SECRET_ACCOUNT, "Petra TTS Key", &api_key) {
+    if secret_tool_store_for(account, "Petra TTS Key", &api_key) {
         let _ = std::fs::remove_file(&path);
         log_line("set_tts_key: 已写入 Secret Service");
         return Ok(());
@@ -2814,11 +2837,12 @@ fn set_tts_key(_app: AppHandle, api_key: String) -> Result<(), String> {
 /// 读 TTS 密钥（Linux）：先 Secret Service，再降级文件。
 #[cfg(target_os = "linux")]
 #[tauri::command]
-fn get_tts_key(_app: AppHandle) -> Result<String, String> {
-    if let Some(v) = secret_tool_lookup_for(TTS_SECRET_ACCOUNT) {
+fn get_tts_key(_app: AppHandle, provider: Option<String>) -> Result<String, String> {
+    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
+    if let Some(v) = secret_tool_lookup_for(account) {
         return Ok(v);
     }
-    let path = linux_tts_key_file()?;
+    let path = linux_tts_key_file(provider.as_deref().unwrap_or(""))?;
     let v = std::fs::read_to_string(&path).map_err(|_| "未设置 TTS Key".to_string())?;
     let v = v.trim().to_string();
     if v.is_empty() {
@@ -4570,9 +4594,15 @@ fn aliyun_base(host: &str) -> Result<String, String> {
     } else {
         format!("https://{h}")
     };
-    // 连路径一起粘进来的：只留域名部分，路径由我们自己拼，免得拼出两条 /api/v1
-    if let Some(i) = h.find("/api/v1") {
-        return Ok(h[..i].to_string());
+    // 连路径一起粘进来的：只留域名部分，路径由我们自己拼，免得拼出两条 /api/v1。
+    // 百炼控制台上能看到三种地址，用户随手复制哪一种都得能用：
+    //   业务空间弹窗里的 API Host（不带路径）
+    //   API-KEY 页的「按量付费 Base URL」…/compatible-mode/v1（那是给对话用的）
+    //   Anthropic 兼容地址 …/apps/anthropic
+    for marker in ["/api/v1", "/compatible-mode", "/apps/"] {
+        if let Some(i) = h.find(marker) {
+            return Ok(h[..i].to_string());
+        }
     }
     Ok(h)
 }
@@ -4596,16 +4626,89 @@ fn truncate_aliyun_instruction(s: &str) -> String {
 }
 
 /// 拼一次百炼请求体。`tone` 为空就是只有文本+音色的最小参数。
+/// 把前端的 explicit_language 代码换成百炼的 `language_hints`。
+///
+/// 官方说明这个字段只影响"数字/缩写/符号怎么念、小语种准不准"，跟情感无关。
+/// 方言归到中文下面（口音由 instruction 指定，不靠这个字段），空串则不传。
+fn aliyun_language_hints(code: &str) -> Vec<String> {
+    let v = code.trim();
+    if v.is_empty() {
+        return Vec::new();
+    }
+    if v == "zh-cn" || v.starts_with("zh-") {
+        return vec!["zh".to_string()];
+    }
+    if v == "es-es" {
+        return vec!["es".to_string()];
+    }
+    vec![v.split('-').next().unwrap_or(v).to_string()]
+}
+
+/// 把整段文本包成 SSML，并在标点处插入显式换气停顿。
+///
+/// 为什么值得做：模型给的标点只说"这儿断一下"，但停多久完全靠它自己发挥，
+/// 长句里常常一口气念完。`<break>` 能把"该喘气"的位置和时长钉死。
+///
+/// 注意三条：①SSML 要求整段包在 `<speak>` 里、XML 特殊字符必须转义；
+/// ②停顿只插在标点**之后**，且总量有上限（插太多会变成一顿一顿）；③任何一步失败
+/// 都要能退回纯文本——上层已经带了"带语气参数失败就退回最小参数"的兜底。
+fn wrap_ssml_breaths(text: &str) -> String {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut out = String::with_capacity(escaped.len() + 64);
+    out.push_str("<speak>");
+    let mut breaks = 0usize;
+    // 距上次停顿已经过了多少个字（标点不计）：太短的句子不插停顿
+    let mut since = 0usize;
+    for ch in escaped.chars() {
+        out.push(ch);
+        if !matches!(ch, '，' | '、' | '；' | '：' | '。' | '！' | '？' | '…' | ' ' | '\n' | '\r') {
+            since += 1;
+        }
+        if breaks >= 8 {
+            continue;
+        }
+        // **只在句末和省略号处**补一点停顿，而且时长压得很轻。
+        //
+        // 第一版在每个逗号后插 120ms、句末 220ms，用户反馈「断句听着太明显」——
+        // 模型本来就会按标点换气，再叠一层显式停顿就成了机械的一顿一顿。
+        // 现在逗号一律不插（交给模型），句末也只补 110ms，且要求这段话说满 10 字才算一句。
+        let ms = match ch {
+            '。' | '！' | '？' | '!' | '?' => Some(110),
+            '…' => Some(180),
+            _ => None,
+        };
+        if let Some(ms) = ms {
+            if since >= 10 {
+                out.push_str(&format!("<break time=\"{ms}ms\"/>"));
+                breaks += 1;
+                since = 0;
+            }
+        }
+    }
+    out.push_str("</speak>");
+    out
+}
+
 fn build_aliyun_body(
     model: &str,
     voice: &str,
     text: &str,
     tone: Option<&TtsTone>,
     sample_rate: u32,
+    language: Option<&str>,
+    ssml: bool,
 ) -> serde_json::Value {
     let text = strip_cot_tags(text);
     let mut input = serde_json::Map::new();
-    input.insert("text".into(), serde_json::Value::String(text));
+    if ssml && !text.trim().is_empty() {
+        input.insert("text".into(), serde_json::Value::String(wrap_ssml_breaths(&text)));
+        input.insert("enable_ssml".into(), serde_json::Value::Bool(true));
+    } else {
+        input.insert("text".into(), serde_json::Value::String(text));
+    }
     input.insert("voice".into(), serde_json::Value::String(voice.to_string()));
     input.insert("format".into(), serde_json::Value::String("mp3".into()));
     input.insert("sample_rate".into(), serde_json::json!(sample_rate));
@@ -4629,18 +4732,54 @@ fn build_aliyun_body(
             );
         }
     }
+    // 字级时间戳：官方只在**流式**输出时给，拉起后每句带 sentence.words[]（毫秒）。
+    // 这是"逐字编辑"（某个字拉长/变调/加气口）唯一靠谱的定位来源，ASR 那套不必上。
+    input.insert("word_timestamp_enabled".into(), serde_json::Value::Bool(true));
+    let hints = aliyun_language_hints(language.unwrap_or(""));
+    if !hints.is_empty() {
+        input.insert("language_hints".into(), serde_json::json!(hints));
+    }
     serde_json::json!({ "model": model, "input": serde_json::Value::Object(input) })
 }
 
 /// 从一次返回里挖出音频（Base64 块 / OSS 链接）或错误信息。
 ///
 /// 流式和非流式共用：流式把音频放在 `output.audio.data`，非流式只给 `output.audio.url`。
+/// 合成结果：音频 + 字级时间戳。
+///
+/// 时间戳是"逐字编辑"的前提（哪个字在哪个毫秒），只有百炼流式且音色支持时才有；
+/// 火山那条路返回空数组，上层按"没有时间戳"处理。
+#[derive(serde::Serialize, Default)]
+struct TtsReply {
+    audio: String,
+    words: Vec<TtsWord>,
+}
+
+#[derive(serde::Serialize, Default, Clone)]
+struct TtsWord {
+    text: String,
+    begin_ms: u64,
+    end_ms: u64,
+}
+
 fn collect_aliyun_output(
     j: &serde_json::Value,
     bytes: &mut Vec<u8>,
     audio_url: &mut Option<String>,
     err: &mut String,
+    words: &mut Vec<TtsWord>,
 ) {
+    // 字级时间戳：流式每句会带 sentence.words[]，一个字一条（begin_time/end_time 毫秒）
+    if let Some(list) = j.pointer("/output/sentence/words").and_then(|w| w.as_array()) {
+        for w in list {
+            let text = w.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let b = w.get("begin_time").and_then(|t| t.as_u64()).unwrap_or(0);
+            let e = w.get("end_time").and_then(|t| t.as_u64()).unwrap_or(0);
+            if !text.is_empty() && e > b {
+                words.push(TtsWord { text, begin_ms: b, end_ms: e });
+            }
+        }
+    }
     if let Some(code) = j.get("code").and_then(|c| c.as_str()) {
         let msg = j.get("message").and_then(|m| m.as_str()).unwrap_or("");
         *err = format!("{} {}", code, msg).trim().to_string();
@@ -4687,7 +4826,7 @@ async fn post_aliyun_plain(
     let mut bytes = Vec::new();
     let mut audio_url = None;
     let mut err = String::new();
-    collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+    // 非流式兜底那条路不产出时间戳，这里传个临时容器
     if !bytes.is_empty() {
         use base64::Engine as _;
         return Ok(format!(
@@ -4713,7 +4852,7 @@ async fn aliyun_synthesize(
     api_key: &str,
     base: &str,
     body: &serde_json::Value,
-) -> Result<String, String> {
+) -> Result<(String, Vec<TtsWord>), String> {
     let url = format!("{base}{ALIYUN_TTS_PATH}");
     let resp = client
         .post(&url)
@@ -4730,6 +4869,7 @@ async fn aliyun_synthesize(
     let mut bytes: Vec<u8> = Vec::new();
     let mut audio_url: Option<String> = None;
     let mut err = String::new();
+    let mut words: Vec<TtsWord> = Vec::new();
     let mut saw_event = false;
     for line in text.lines() {
         let t = line.trim();
@@ -4740,17 +4880,17 @@ async fn aliyun_synthesize(
         }
         let Ok(j) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
         saw_event = true;
-        collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+        collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err, &mut words);
     }
     // 服务端可能压根没按 SSE 分块（直接把整段 JSON 回过来）——那条也要认
     if !saw_event {
         if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
-            collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err);
+            collect_aliyun_output(&j, &mut bytes, &mut audio_url, &mut err, &mut words);
         }
     }
     if !bytes.is_empty() {
         use base64::Engine as _;
-        return Ok(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        return Ok((base64::engine::general_purpose::STANDARD.encode(&bytes), words));
     }
     if status.is_success() && audio_url.is_none() && err.is_empty() {
         if let Ok(u) = post_aliyun_plain(client, api_key, &url, body).await {
@@ -4768,7 +4908,7 @@ async fn aliyun_synthesize(
         }
         let data = fetched.bytes().await.map_err(|e| format!("音频读取失败：{e}"))?;
         use base64::Engine as _;
-        return Ok(base64::engine::general_purpose::STANDARD.encode(&data));
+        return Ok((base64::engine::general_purpose::STANDARD.encode(&data), words));
     }
     if err.is_empty() {
         return Err(format!(
@@ -4788,7 +4928,9 @@ async fn aliyun_tts(
     tone: Option<TtsTone>,
     host: String,
     model: String,
-) -> Result<String, String> {
+    language: Option<String>,
+    ssml: bool,
+) -> Result<TtsReply, String> {
     if api_key.trim().is_empty() {
         return Err("还没填「API Key」：去百炼控制台建一个，填到 语音设置 → API Key".into());
     }
@@ -4815,9 +4957,9 @@ async fn aliyun_tts(
 
     let mut last_err = String::new();
     for &rate in &[48000u32, 24000u32] {
-        let body = build_aliyun_body(&model, voice.trim(), &text, tone.as_ref(), rate);
+        let body = build_aliyun_body(&model, voice.trim(), &text, tone.as_ref(), rate, language.as_deref(), ssml);
         match aliyun_synthesize(&client, api_key.trim(), &base, &body).await {
-            Ok(audio) => return Ok(audio),
+            Ok((audio, words)) => return Ok(TtsReply { audio, words }),
             Err(e) => {
                 last_err = e;
                 // 只有"采样率不被接受"才值得换 24k 再试一次；Key 错/音色错再试也是白花一次请求
@@ -4836,15 +4978,137 @@ async fn aliyun_tts(
         || last_err.contains("InvalidParameter")
         || last_err.contains("instruction");
     if tone.is_some() && param_issue {
-        let body = build_aliyun_body(&model, voice.trim(), &text, None, 24000);
-        if let Ok(audio) = aliyun_synthesize(&client, api_key.trim(), &base, &body).await {
+        // 兜底一律用纯文本：SSML 本身也可能就是失败原因
+        let body = build_aliyun_body(&model, voice.trim(), &text, None, 24000, language.as_deref(), false);
+        if let Ok((audio, words)) = aliyun_synthesize(&client, api_key.trim(), &base, &body).await {
             log_verbose(&format!("[tts] 百炼带语气参数失败，已退回基础参数：{last_err}"));
-            return Ok(audio);
+            return Ok(TtsReply { audio, words });
         }
     }
     Err(last_err)
 }
 
+/// 音色复刻第 1 步：把一段音频交给百炼，建一个绑定到 `target_model` 的音色。
+///
+/// 音频用 **Base64 Data URI** 直传（官方支持），用户不需要先把文件传到什么公网地址。
+/// 返回 voice_id；刚建出来一般是 DEPLOYING，要再用 `tts_query_voice` 轮询到 OK。
+/// 轮询放在前端做：这里没有 tokio，塞个 sleep 会把 async 线程堵死。
+#[tauri::command]
+async fn tts_create_voice(
+    api_key: String,
+    endpoint: Option<String>,
+    model: Option<String>,
+    audio: String,
+    prefix: Option<String>,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err("还没填「API Key」：去百炼控制台建一个，填到 语音设置 → API Key".into());
+    }
+    if audio.trim().is_empty() {
+        return Err("没拿到音频数据：重新选一次文件".into());
+    }
+    let base = aliyun_base(endpoint.as_deref().unwrap_or(""))?;
+    let model = {
+        let m = model.unwrap_or_default();
+        let m = m.trim();
+        if m.is_empty() { ALIYUN_DEFAULT_MODEL.to_string() } else { m.to_string() }
+    };
+    let prefix = {
+        let p = prefix.unwrap_or_default();
+        let p = p.trim();
+        if p.is_empty() { "petra".to_string() } else { p.to_string() }
+    };
+    let url = format!("{base}/api/v1/services/audio/tts/customization");
+    // 上传几十兆 base64 + 服务端排队，给足 120 秒
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+    let body = serde_json::json!({
+        "model": "voice-enrollment",
+        "input": {
+            "action": "create_voice",
+            "target_model": model,
+            "prefix": prefix,
+            "audio": audio,
+        }
+    });
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("复刻请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("复刻返回读取失败：{e}"))?;
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+    let voice_id = j
+        .pointer("/output/voice_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if voice_id.is_empty() {
+        let code = j.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        let msg = j.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        // 音频不合规时百炼会给很具体的提示（太短/有噪音/多人声），原样带给用户
+        let detail = format!("{code} {msg}").trim().to_string();
+        return Err(if detail.is_empty() {
+            format!(
+                "复刻失败（HTTP {}）：{}",
+                status.as_u16(),
+                text.chars().take(300).collect::<String>()
+            )
+        } else {
+            format!("复刻失败（HTTP {}）：{}", status.as_u16(), detail)
+        });
+    }
+    log_verbose(&format!("[tts] 已提交音色复刻：{voice_id}"));
+    Ok(voice_id)
+}
+
+/// 音色复刻第 2 步：查一次部署状态。
+///
+/// 返回 `OK` / `DEPLOYING` / 失败原因原文。前端一秒问一次，问不到就一直用
+/// 返回的 voice_id（音色已经在账号里了，通常只是还在部署）。
+#[tauri::command]
+async fn tts_query_voice(
+    api_key: String,
+    endpoint: Option<String>,
+    voice_id: String,
+) -> Result<String, String> {
+    if api_key.trim().is_empty() {
+        return Err("还没填「API Key」".into());
+    }
+    let base = aliyun_base(endpoint.as_deref().unwrap_or(""))?;
+    let url = format!("{base}/api/v1/services/audio/tts/customization");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+    let body = serde_json::json!({
+        "model": "voice-enrollment",
+        "input": { "action": "query_voice", "voice_id": voice_id }
+    });
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("查询音色状态失败：{e}"))?;
+    let text = resp.text().await.map_err(|e| format!("查询返回读取失败：{e}"))?;
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(st) = j.pointer("/output/status").and_then(|v| v.as_str()) {
+        return Ok(st.to_string());
+    }
+    let code = j.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let msg = j.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    Err(format!("查询音色状态失败：{code} {msg}").trim().to_string())
+}
 /// 已经验证可用的采样率（0 = 还没定）。
 ///
 /// 高采样率是"声音更透"的前提，但部分复刻音色只吃 24k；不记住结论的话，
@@ -4864,7 +5128,9 @@ async fn tts_synthesize(
     endpoint: Option<String>,
     // 百炼的语音模型（只有 aliyun 用得到），例如 cosyvoice-v3.5-flash
     model: Option<String>,
-) -> Result<String, String> {
+    // 是否用 SSML 在标点处插显式换气停顿（只有 aliyun 用得到）
+    ssml: Option<bool>,
+) -> Result<TtsReply, String> {
     if provider.as_deref().unwrap_or("volc") == "aliyun" {
         return aliyun_tts(
             api_key,
@@ -4873,6 +5139,8 @@ async fn tts_synthesize(
             tone,
             endpoint.unwrap_or_default(),
             model.unwrap_or_default(),
+            language,
+            ssml.unwrap_or(true),
         )
         .await;
     }
@@ -4917,7 +5185,7 @@ async fn tts_synthesize(
                             log_verbose("[tts] 48k 合成失败，已退回 24k（本进程后续都用 24k）");
                         }
                     }
-                    return Ok(audio);
+                    return Ok(TtsReply { audio, words: Vec::new() });
                 }
                 Err(e) => {
                     last_err = e;
@@ -4936,7 +5204,7 @@ async fn tts_synthesize(
             for rid in RESOURCE_IDS {
                 if let Ok(audio) = post_tts(&client, &api_key, rid, &plain).await {
                     log_verbose(&format!("[tts] 带语气参数合成失败，已退回标准参数（{rid}）：{last_err}"));
-                    return Ok(audio);
+                    return Ok(TtsReply { audio, words: Vec::new() });
                 }
             }
         }
@@ -6913,7 +7181,7 @@ pub fn run() {
             assistant_memory::memory_pending, assistant_memory::memory_pending_corrections, assistant_memory::memory_commit,
             schedule_shutdown, cancel_shutdown,
             register_assistant_shortcut, unregister_assistant_shortcut, capture_hotkey,
-            tts_synthesize, set_tts_key, get_tts_key,
+            tts_synthesize, set_tts_key, get_tts_key, tts_create_voice, tts_query_voice,
             asr_transcribe, set_asr_key, get_asr_key, asr_key_ready, asr_model_name, asr_key_info,
             wake::wake_selftest, wake::wake_encode, wake::wake_start, wake::wake_stop, wake::wake_set_paused,
             register_voice_shortcut, unregister_voice_shortcut, save_desktop_image,
