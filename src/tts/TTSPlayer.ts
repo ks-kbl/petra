@@ -224,6 +224,15 @@ export function cosyTone(
   return tone;
 }
 
+/**
+ * 所有音色都带上的"别念稿"要求。
+ *
+ * 这条跟情绪无关，所以不受「增强语气」开关控制：它管的是最基础的听感——
+ * 一句一句往外蹦、每句都重新起调，听起来就像机器念字。官方 instruction 上限
+ * 100 字符（汉字算 2），这句 ~20 字，和情绪口令合起来仍在限内。
+ */
+const FLUENCY_INSTRUCTION = "像平常聊天那样连贯自然，别一字一顿。";
+
 /** CoT 语音标签里用的短标签（太长会把单句撑过 64 字限制） */
 const EMOTION_TAG_TEXT: Record<string, string> = {
   happy: "开心",
@@ -535,6 +544,13 @@ class TTSPlayer {
     // 方言说得更碎：把每段的字数上限压下来，让"一句一个意思"真的落到分段上，
     // 否则模型给了短句、播放器又拼回长段，听起来还是一口气念完。
     const limits = speechLimits(this.spokenSegments);
+    const ttsSettings = loadSettings().tts;
+    // 百炼这边"一句一请求"最明显（用户反馈粤语尤其一字一顿）：把短句攒到 40 字再合成，
+    // 接缝少一半；火山那条路保持原样，免得动到已经调好的节奏。
+    if (this.spokenSegments > 0 && (ttsSettings.provider ?? "volc") === "aliyun") {
+      limits.minChars = Math.max(limits.minChars ?? 0, 40);
+      limits.maxChars = Math.min(limits.maxChars ?? 140, 120);
+    }
     if (dialectOf(loadSettings().assistant.outputLanguage ?? "")) {
       // 方言最容易"一字一顿"，根因是**每句话都单独合成**：方言的句子本来就短，
       // 一句一请求 = 每句都有完整开头收尾语调 + 段间停顿，听着就是一个字一个字蹦。
@@ -682,7 +698,13 @@ class TTSPlayer {
       // 方言是用户在设置里选的，不是 AI 演出来的，所以**不受「增强语气」开关限制**：
       // 选四川话就得念成四川话，否则文字是方言、声音是普通话，很出戏。
       const dialect = ttsDialectInstruction(loadSettings().assistant.outputLanguage ?? "");
-      if (dialect) tone.instruction = `${dialect}${tone.instruction ?? ""}`;
+      if (dialect) {
+        tone.instruction = `${dialect}${tone.instruction ?? ""}`;
+      } else {
+        // 不是方言也要"连贯"：用户反馈"所有音色都要流畅，不是只有粤语"。
+        // 这句跟情绪无关（增强语气关着也发），因为它管的是"别一字一顿"这个基本听感。
+        tone.instruction = `${FLUENCY_INSTRUCTION}${tone.instruction ?? ""}`;
+      }
       return { text, tone };
     }
     // 语速/音调这两项**和"增强语气"开关无关**：它们是 audio_params 里的标准字段，
