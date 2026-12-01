@@ -17,10 +17,11 @@ import { keepTurnLocal, type TurnContext, type TurnIntent } from "./conversation
 import { addLoop, loopLine, markAnswered, type PendingLoop } from "./openLoopReview";
 import { evaluateGate, type GateResult } from "./proactiveGate";
 import {
-  addEvent, currentMood, isUpset, looksLikeApology, moodLine, pruneEvents, soften, insultStrength,
+  addEvent, angerHalfLife, currentMood, isUpset, looksLikeApology, moodLine, pruneEvents, soften, insultStrength,
   type AffectEvent, type AffectKind,
 } from "./affect";
 import { applyAffect, decay, defaultFavor, favorLine, toneLine, type Favor } from "./favor";
+import { bondLine, loadBond, noteChat, noteQuarrel, noteReconcile, saveBond } from "./bond";
 import { detectTraits, type RoutineTrait } from "./personaRoutine";
 import { addressLine, addressTier, deriveAddressForms, type AddressForms } from "./address";
 import { depthFor, depthLine, sharpnessLine } from "./depth";
@@ -157,6 +158,8 @@ export function noteUserMessage(text: string, now = Date.now(), turn?: TurnConte
     d.habits = learnHabits(d.recentUser, d.habits);
   }
   d.loops = markAnswered(d.loops, now);
+  // 关系账本：今天聊过（后面拌嘴/和好都写到同一份上）
+  let bond = noteChat(loadBond(now), now);
   // 道歉/哄人：负面情绪的半衰期打折（心软），好感小涨
   if (turn?.repairReason) {
     // 只撤回被明确澄清的最近误会；不清掉其它负面情绪，也不凭空加好感。
@@ -164,22 +167,25 @@ export function noteUserMessage(text: string, now = Date.now(), turn?: TurnConte
   } else if (looksLikeApology(t)) {
     d.affect = soften(d.affect, 0.5);
     d.favor = applyAffect(d.favor, 0.3, now);
+    bond = noteReconcile(bond);
   }
   // 可能伤人的话：先按启发式记一条，强度低的会在下一轮被自己冲淡；
-  // **半衰期由人设定**（懒散/爱吃的人设心软得快，其它人设记久一点）
+  // **半衰期由人设决定**（懒散/爱吃的人设心软得快，其它人设记久一点）
   const hurt = insultStrength(t);
   if (hurt > 0 && turn?.intent !== "repair") {
-    const soft = d.traits.includes("lazy") || d.traits.includes("food");
+    bond = noteQuarrel(bond, t.slice(0, 24), now);
+    // 多久消气由人设决定（angryHalfLife），不再写死"软 70 分钟 / 硬 150 分钟"。
     d.affect = addEvent(d.affect, {
       id: `${now}:${t.slice(0, 10)}`,
       kind: hurt >= 0.6 ? "hurt" : "annoyed",
       reason: t.slice(0, 40),
       intensity: -hurt,
       startedAt: now,
-      halfLifeMin: hurt >= 0.6 ? (soft ? 70 : 150) : 40,
+      halfLifeMin: angerHalfLife(d.traits, hurt, hurt >= 0.6 ? 110 : 60),
     }, now);
     d.favor = applyAffect(d.favor, -hurt * 0.5, now);
   }
+  saveBond(bond);
   save();
 }
 
@@ -315,6 +321,8 @@ export function promptBlock(now = Date.now(), userText = "", intent?: TurnIntent
   if (tone) parts.push(`【语气】${tone}`);
   const fav = favorLine(d.favor);
   if (fav) parts.push(`【关系】${fav}`);
+  // 具体发生过的事（认识多久、拌过几次嘴、和好过几回）——"聊出感情"就是这些细节堆出来的
+  parts.push(bondLine(loadBond(now), now, d.favor.score));
   // 手动聊天的任务深度不被心情截断；问候保留原来的深浅策略。
   parts.push(`【说话的深浅】${depthLine(depthFor({ text: userText, mood: intent ? 0 : moodValue }))}`);
   const sharp = intent === "close" || intent === "repair" ? "" : sharpnessLine(moodValue);

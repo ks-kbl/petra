@@ -122,6 +122,7 @@ import { copyText } from "./ui/clipboard";
 import { setVisibleRect, clampIntoRect, fitSizeInRect } from "./ui/visible";
 import { infoPanelPlacement } from "./ui/infoPanelPlacement";
 import { clamp } from "./utils/math";
+import { loadBond, noteShared, saveBond } from "./assistant/bond";
 import { loadSettings, saveSettings as saveSettingsRaw, composePersona, snapshotPersonaPreset, applyPersonaPreset, type Settings, type AssistantProvider } from "./utils/settings";
 import { OUTPUT_LANGUAGE_OPTIONS, ttsLanguageOptions } from "./utils/outputLanguage";
 import { ACTIVITY_LABEL, nextActivity, type ActivityLevel } from "./utils/settings";
@@ -5735,6 +5736,9 @@ function startMusicJournaling(): void {
     if (key === lastKey) return;
     lastKey = key;
     trackMusic(p.title, p.artist ?? "");
+    // 一起听过的歌也是"共同经历"：歌名很长就截一下，账本里只留一句人话
+    const bond = noteShared(loadBond(), `听过《${p.title.trim().slice(0, 18)}》`);
+    saveBond(bond);
   });
 }
 
