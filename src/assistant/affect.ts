@@ -98,7 +98,11 @@ export function moodLine(events: AffectEvent[], now = Date.now()): string {
   // 注意：这里**不规定"话短"或"语气冲"**——那由 expressionStyle 按人设决定
   // （阴阳怪气型生气时话反而更多）。两处都写就会互相打架。
   if (value <= -0.55) {
-    return `你现在正在生气${why}。不要装作没事，也别主动开新话题；被问到为什么生气就直说原因。`;
+    // 生气必须"说出来"，不能只靠冷淡 —— 用户原话：「她生气的时候第一时间看不出来，
+    // 给她发第二句她不出声，然后说什么她生气了，这样会让人感到莫名其妙」。
+    return `你现在正在生气${why}。不要装作没事，也别主动开新话题；` +
+      `第一句就让人听得出你在不高兴（比如先一句「……」或直接说「我现在不太高兴」），别只用沉默或冷淡表达；` +
+      `被问到为什么生气就直说原因。`;
   }
   if (value < -0.2) {
     return `你还有点不爽${why}。不用一直揪着不放，但也没必要装作完全不在意。`;
@@ -150,7 +154,29 @@ export function looksLikeApology(text: string): boolean {
 export function insultStrength(text: string): number {
   const t = (text || "").trim();
   if (!t) return 0;
-  if (/(胖|肥|丑|笨|智障|废物|垃圾|讨厌你|滚|闭嘴)/.test(t)) return 0.7;
-  if (/(傻|蠢|菜|无语|离谱)/.test(t)) return 0.35;
+  // 抛弃类最伤人：用户原话里的「不要你了」以前一条都不匹配，所以她说"一点感情没有"。
+  // 这些必须带"你"或明确的指向，避免把「这个不要了」「我走了」误判成抛弃。
+  if (/(不想要你|不要你了|不要你啦|不要你咯|换掉你|把你(删|卸|扔|丢掉)|再也不(见你|理你|要你)|不想(要|理)你|滚出去|分手)/.test(t)) return 0.85;
+  if (/(讨厌你|烦死你|烦你|不喜欢你|受够(你|了))/.test(t)) return 0.7;
+  if (/(胖|肥|丑|笨|智障|废物|垃圾|滚|闭嘴)/.test(t)) return 0.65;
+  if (/(傻|蠢|菜|无语|离谱|没意思)/.test(t)) return 0.35;
   return 0;
+}
+
+/**
+ * 生气多久由**人设**决定，不由写死的常量决定（用户原话：「根据人设让AI决定」）。
+ *
+ * 心软/吃货型的气一小时就消，骄傲/嘴硬型能记一晚上；强度越大记得越久。
+ * 返回分钟，钳到 20~1440（最久一天，第二天还翻旧账就不像人了）。
+ */
+export function angerHalfLife(traits: string[], intensity: number, baseMin = 90): number {
+  const t = new Set(traits.map((x) => x.toLowerCase()));
+  let factor = 1;
+  if (t.has("lazy") || t.has("food") || t.has("gentle")) factor *= 0.6;
+  if (t.has("proud") || t.has("tsundere") || t.has("stubborn")) factor *= 1.8;
+  if (t.has("clingy")) factor *= 0.85;
+  if (t.has("cold") || t.has("aloof")) factor *= 2.2;
+  // 强度 0~1 → 0.7~1.7 倍：小事消得快，被真正伤到记得久
+  const scaled = baseMin * factor * (0.7 + Math.max(0, Math.min(1, intensity)));
+  return Math.max(20, Math.min(1440, Math.round(scaled)));
 }

@@ -16,6 +16,7 @@ import { chatStream, estimateTokens, extractCommand, stripCommand, PROVIDERS, is
 import { classifyEmotion, classifyAssistantEmotion, moodFallbackEmotion, reactNow, emotionEmoji, boostMood, getMood, type EmotionTag } from "./EmotionEngine";
 import type { AssistantProvider } from "../utils/settings";
 import { trackEvent } from "../features/diary/DiaryEventTracker";
+import { loadBond, noteShared, saveBond } from "./bond";
 import { dailyDraw, hasDrawnToday, getTodayDraw, getCollectionProgress } from "../features/card/DailyCardManager";
 import { loadDiaries, getDiary } from "../features/diary/DiaryManager";
 import { composePersonaAnchor, loadSettings, saveSettings } from "../utils/settings";
@@ -2206,12 +2207,27 @@ async function sendTurn(text: string) {
     if (refuseLine) {
       const b = addBubble("ai", refuseLine);
       scheduleFade(b, 9000);
+      // 生气不能只靠"不出声"表达（用户原话："给她发第二句她不出声，然后说什么她生气了，
+      // 这样会让人感到莫名其妙"）。拒绝的话要照常画出来，也要念出来。
+      if (s.tts.enabled && s.tts.speakerId) {
+        ttsPlayer.setEmotion("angry");
+        ttsPlayer.pushDelta(refuseLine);
+        ttsPlayer.flush();
+      }
+      // 当轮就把脸色摆出来，别等下一轮才从字里行间看出来
+      reactNow("angry", true);
       busy = false;
       return;
     }
   }
   const listeningCue = presence.reaction;
   if (!explicitEdit) reactNow(listeningCue);
+  // 她自己的心情也要当轮反映在脸上：被说了"不要你了"这种话，表情立刻变，
+  // 而不是等下一轮再从文字里让用户猜。
+  {
+    const ownMood = lifeRuntime.promptMood();
+    if (ownMood < -0.2) reactNow("angry", true);
+  }
   boostMood("chat");
   if (userEmo !== "neutral") boostMood(userEmo);
   // 截图：模型也可以自己用 capture_screen 触发；但用户明显在说"眼前这个东西"时，
@@ -3553,6 +3569,8 @@ async function generateProactive(cancelled: () => boolean): Promise<boolean> {
 /** 抽卡点评：用户关闭抽卡面板后，让 AI 根据卡牌结果发表评论（不污染聊天历史） */
 export async function triggerCardCommentary(card: { rarity: string; theme: string; baseText: string; aiText: string }) {
   if (busy) return;
+  // 抽卡是"一起做过的事"：记进关系账本，之后她会用"上次你抽到那张…"当由头
+  saveBond(noteShared(loadBond(), `抽到过一张${card.rarity}卡（${card.theme.slice(0, 10)}）`));
   const s = loadSettings();
   const apiKey = await ensureApiKey();
   if (!s.assistant.enabled || !isProviderReady(s.assistant, apiKey)) return;
