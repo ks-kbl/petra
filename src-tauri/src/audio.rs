@@ -46,6 +46,14 @@ pub fn start_loopback_capture(app: AppHandle, enabled: Arc<AtomicBool>) {
             }
             Err(e) => {
                 adbg!("[audio] 捕获失败: {e}");
+                // AUDCLNT_E_DEVICE_INVALIDATED(0x88890004)：歌/视频播完、切播放设备、
+                // 独占模式切换都会出现，下一轮重连就好。
+                // 以前它也会弹窗，用户在什么都没开的情况下看到"音频走丢了"——
+                // 这类常态中断只在日志里留痕，不打扰用户。
+                if is_transient_capture_error(&e) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
                 if !error_reported {
                     error_reported = true;
                     let _ = app.emit("audio:error", format!("音频捕获不可用：{e}"));
@@ -54,6 +62,16 @@ pub fn start_loopback_capture(app: AppHandle, enabled: Arc<AtomicBool>) {
             }
         }
     }
+}
+
+/// 播放停止/设备切换引起的瞬时中断，重连即可恢复，不该当成故障告诉用户。
+pub fn is_transient_capture_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("0x88890004")
+        || e.contains("audclnt_e_device_invalidated")
+        || e.contains("audclnt_e_service_not_running")
+        || e.contains("audclnt_e_exclusive_mode_not_available")
+        || e.contains("0x8889000a")
 }
 
 fn run_capture(app: AppHandle, enabled: Arc<AtomicBool>) -> Result<(), String> {
@@ -224,3 +242,22 @@ fn decode_int_sample(bytes: &[u8], bps: usize) -> f64 {
 
 #[allow(dead_code)]
 const _SUBTYPE_PCM_GUARD: GUID = SUBTYPE_PCM;
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_capture_error;
+
+    #[test]
+    fn device_invalidated_is_not_a_user_facing_failure() {
+        // 用户截图里的原话就是这条：歌/视频放完就弹「音频走丢了：0x88890004」
+        assert!(is_transient_capture_error("音频捕获不可用：0x88890004"));
+        assert!(is_transient_capture_error("AUDCLNT_E_DEVICE_INVALIDATED"));
+        assert!(is_transient_capture_error("audclnt_e_service_not_running".into()));
+    }
+
+    #[test]
+    fn real_setup_errors_still_reach_the_user() {
+        assert!(!is_transient_capture_error("无法创建设备枚举器：Class not registered"));
+        assert!(!is_transient_capture_error("GetMixFormat 返回空"));
+    }
+}

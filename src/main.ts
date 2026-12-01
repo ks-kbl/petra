@@ -1857,8 +1857,22 @@ async function boot() {
     })
     .catch(() => {});
 
+  let lastAudioErrorAt = 0;
   listen<string | object>("audio:error", (e) => {
-    toast(`音频走丢了：${typeof e.payload === "string" ? e.payload : JSON.stringify(e.payload)}`, "warn");
+    const detail = typeof e.payload === "string" ? e.payload : JSON.stringify(e.payload);
+    // 歌/视频播完、切播放设备时 WASAPI 会报 AUDCLNT_E_DEVICE_INVALIDATED(0x88890004)，
+    // 下一轮自动重连就好。这类常态中断不该弹窗——用户没开歌词，放完视频却看到
+    // 「音频走丢了：音频捕获不可用：0x88890004」，只会以为软件坏了。
+    if (/0x88890004|0x8889000a|DEVICE_INVALIDATED|SERVICE_NOT_RUNNING/i.test(detail)) {
+      void invoke("debug_log_warn", { msg: `[audio] 播放中断，自动重连：${detail}` }).catch(() => {});
+      if (settings.audioEnabled) void invoke("set_audio_enabled", { enabled: true });
+      return;
+    }
+    // 真正的故障也别连弹：同一类问题 10 分钟内只提示一次
+    const nowMs = Date.now();
+    if (nowMs - lastAudioErrorAt < 10 * 60 * 1000) return;
+    lastAudioErrorAt = nowMs;
+    toast(`音频走丢了：${detail}`, "warn");
     // 不要因为一次瞬时失败就关掉功能并写进设置；Rust 侧 3 秒后会自动重连，
     // 但 enabled=false 会让它再也推不出 PCM（前端也收不到恢复事件）——
     // 以前一次蓝牙重连/切播放设备就把「跟随音乐」永久关了，还得手动去设置里开。
@@ -4412,7 +4426,10 @@ async function applyPanelPatch(patch: Record<string, unknown>): Promise<void> {
   // 留一条日志：面板改了什么一眼能在 lasted.log 里查到（用户报「面板改了没反应」时靠它定位）
   void invoke("debug_mark", { msg: `[panel] 应用补丁：${[...changed].join(", ")}` }).catch(() => {});
   saveSettingsRaw(settings); // 只落盘；末尾统一回推一次，别在这里触发防抖循环
-  if (changed.has("tts")) syncTtsPlayer();
+  // 换语言只动 assistant，但朗读也要跟着改口音/语言；两组任一变化都重推一次。
+  if (changed.has("tts") || (patch.assistant as Record<string, unknown> | undefined)?.outputLanguage !== undefined) {
+    syncTtsPlayer();
+  }
   // 面板改了「输入框空闲收起」→ 落盘之后按新值重新计时（必须在 save 之后，否则读到旧值）
   if (assistantPatch && "inputIdleHideSec" in assistantPatch) rearmIdleTimer();
   // record=true：控制面板拖大小也要按模型记下来，否则切走再切回就被重置成 100%

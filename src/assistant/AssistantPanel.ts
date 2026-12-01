@@ -20,7 +20,7 @@ import { dailyDraw, hasDrawnToday, getTodayDraw, getCollectionProgress } from ".
 import { loadDiaries, getDiary } from "../features/diary/DiaryManager";
 import { composePersonaAnchor, loadSettings, saveSettings } from "../utils/settings";
 import { getApiKey, currentKeyScope, normalizeOpenAIBase } from "./apiKey";
-import { buildLanguageInstruction, buildSpeechStyleNote, isChineseOutput, isDialect, langNameOf, splitTranslation } from "../utils/outputLanguage";
+import { buildLanguageInstruction, buildLanguageSwitchNote, buildSpeechStyleNote, isChineseOutput, isDialect, langNameOf, splitTranslation } from "../utils/outputLanguage";
 import { buildThinkNotes } from "./thinkNotes";
 import { parseProsodyMarks } from "../tts/prosodyMarks";
 import { appNameFromTitle, frontWindowForModel, isDesktopWindow, isOwnWindow } from "../utils/foregroundApp";
@@ -1996,7 +1996,9 @@ function makeStreamColorHook(el: HTMLElement, sink?: (delta: string) => void): {
 /** 注入 system prompt 的紧凑环境上下文（约 20-30 token：称呼 + 时间 + 陪伴时长，增强陪伴感） */
 function buildChatContext(nickname: string, outputLang: string): string {
   const now = new Date();
-  const hour = now.getHours();
+  // 只给到"几点"是不够的：用户问「现在几点」时，模型只能报到小时，
+  // 09:50 会被答成"九点"，看起来就是报时不准。这里给到分钟，并要求照抄。
+  const clock = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   const day = now.toLocaleDateString("zh-CN", { weekday: "long" });
   const parts: string[] = [];
   // 称呼在聊天轮里也重申一遍（人设里已经有了，这里贴着这轮对话再说一次）：
@@ -2010,7 +2012,9 @@ function buildChatContext(nickname: string, outputLang: string): string {
   } else {
     parts.push("对用户的称呼没有指定：直接用「你」，不要自创昵称");
   }
-  parts.push(`现在：${day}${hour}点`);
+  parts.push(`现在：${day} ${clock}（24 小时制，本地时间）`);
+  // 时间类问题必须照抄，不能让模型按"大概几点"估一个：它没有真实时钟。
+  parts.push("用户问「现在几点」时，直接用上面这个时间回答（可以说成「X 点 Y 分」），不要只报到小时，也不要估算或编造");
   return `[环境] ${parts.join("；")}`;
 }
 
@@ -2023,6 +2027,28 @@ async function send(text: string) {
   sending = true;
   try { await sendTurn(text); }
   finally { sending = false; }
+}
+
+/** 上一轮真正用过的语言：换语言时用它判断要不要压一条"改口"边界 */
+let lastReplyLanguage = "";
+
+/**
+ * 从历史里挑出最近一条助手回复，粗略判断它用的是不是方言。
+ *
+ * 冷启动时 `lastReplyLanguage` 是空的，而历史里可能还留着整段粤语；这时不压边界，
+ * 模型就会接着上文说方言（用户反馈的"换回来还抽风"）。只认方言关键词，
+ * 认不出就返回空串（按"语言没变"处理，不乱压指令）。
+ */
+async function lastHistoryLanguage(history: ChatMessage[]): Promise<string> {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (entry.role !== "assistant" || typeof entry.content !== "string") continue;
+    const text = entry.content.split(/\n-{3,}\n/)[0];
+    if (/[唔咩嘅嘢佢哋咁啲冇睇嚟]/.test(text)) return "zh-yue";
+    if (/[啥子巴适晓得要得咯嘛噻]/.test(text)) return "zh-sichuan";
+    return "";
+  }
+  return "";
 }
 
 async function sendTurn(text: string) {
@@ -2200,6 +2226,11 @@ async function sendTurn(text: string) {
   // 整段一次出现、不要一个字一个字冒；方言和普通话对照也一起出现）。
   // 关掉语音或关了这个开关就还是原来的流式直显。
   const speechSync = ttsPlayer.configured && s.tts.syncBubble !== false;
+  // 同步模式下气泡要等语音开口才铺字。以前这个空壳是可见的，于是屏幕上会挂着一个
+  // 只有小喇叭的黄色空框（用户截图：「不要出现这个框，没有用，影响观感」）。
+  // 用 visibility 而不是 display：布局和位置不变，只是还没内容时不画出来。
+  if (speechSync) loading.style.visibility = "hidden";
+  const revealBubble = () => { if (loading.style.visibility) loading.style.visibility = ""; };
   let speechStarted = false;
   if (speechSync) ttsPlayer.onSegmentStart(() => { speechStarted = true; });
   // 同步模式下不往气泡里写流式文字（只喂给情绪识别）
@@ -2208,7 +2239,7 @@ async function sendTurn(text: string) {
   try {
     const media = music ? await invoke<MediaPayload | null>("current_music_metadata").catch(() => null) : null;
     const track = media?.hasSession && media.playing ? combineMusicEvidence(media, currentMusicSnapshot()) : null;
-    if (media && track && !track.lyric) setBubbleText(loading, "正在查这首歌的歌词…");
+    if (media && track && !track.lyric) { setBubbleText(loading, "正在查这首歌的歌词…"); revealBubble(); }
     const musicTrack = media && track ? await loadMusicEvidence(media, track.lyric, getLyrics) : null;
     const musicCtx = music ? currentMusicNote(text, musicTrack) : "";
     const needsScreen = /屏幕|截图|画面|界面/.test(text)
@@ -2231,6 +2262,7 @@ async function sendTurn(text: string) {
     if (explicitEdit) {
       const result = await runImageEdit(text, editSources, loading);
       setBubbleText(loading, result);
+      revealBubble();
       pushHistory({ role: "assistant", content: result });
       saveHistory();
       scheduleFade(loading, readingHoldMs(result, 8000));
@@ -2269,6 +2301,12 @@ async function sendTurn(text: string) {
       ].filter(Boolean).join("\n\n");
       const ctxMemories = recalled;
       const langInstruction = buildLanguageInstruction(s.assistant.outputLanguage ?? "", { pinChinese: true });
+      // 换语言/方言后的第一轮：历史里整段都是旧说法，只靠"你现在用X"压不住，
+      // 额外压一条边界，明确"旧回复是旧设置，不要照着说"。
+      // 首次对话没有"上一轮"，但历史里可能全是旧方言：从当前设置反推一个边界出来。
+      const previousLanguage = lastReplyLanguage || (await lastHistoryLanguage(history));
+      const switchNote = buildLanguageSwitchNote(previousLanguage, s.assistant.outputLanguage ?? "");
+      lastReplyLanguage = s.assistant.outputLanguage ?? "";
       // 生图能力要和模型说清楚：没配生图接入就**当场如实说明**，别硬调工具再报"接口没连上"。
       // 生图现在是独立接入（自己的供应商/端点/Key），不再看对话端点"像不像能画图"。
       const imageCtx = imgState.ready
@@ -2297,7 +2335,7 @@ async function sendTurn(text: string) {
         (autoScreenAttached ? "\n\n" + AUTO_SCREEN_NOTE : "") +
         (musicCtx ? "\n\n" + musicCtx : "") +
         (expiredNote ? "\n\n" + expiredNote : "") +
-        "\n\n" + turnReplyGuide(turn.intent, turn.replyToGreeting) + "\n\n" + ([presence.note, scopeGuide, memoryOutcomeGuide, buildSpeechStyleNote(s.assistant.outputLanguage ?? ""), thinkNote.trim(),
+        "\n\n" + turnReplyGuide(turn.intent, turn.replyToGreeting) + "\n\n" + ([presence.note, scopeGuide, memoryOutcomeGuide, switchNote, buildSpeechStyleNote(s.assistant.outputLanguage ?? ""), thinkNote.trim(),
         // 让 AI 自己决定"哪个词该拖/该重"：它只标位置，毫秒和倍数由本地 DSP 算\n        "【语气标记（可选，用户看不到）】必要时可以用 [拖]词[/拖] 标「这个字拖长一点」、[重]词[/重] 标「这里加重」；一条回复最多 1~2 处，只在真要强调时才用，别解释这些标记。",
         langInstruction].filter(Boolean).join("\n\n"));
 
@@ -2391,6 +2429,8 @@ async function sendTurn(text: string) {
       const paintBubble = (glossText: string) => {
         if (bubblePainted) return;
         bubblePainted = true;
+        // 有内容了才显形：空壳（只有小喇叭那种）不出现
+        revealBubble();
         setBubbleText(loading, "");
         bubbleBody(loading).append(document.createTextNode(aiEmo !== "neutral" ? `${emotionEmoji(aiEmo)} ${mainText}` : mainText));
         // 方言：普通话对照跟原文同一个气泡、同一时刻出现（用户要"一起显示"）
@@ -2509,6 +2549,7 @@ async function sendTurn(text: string) {
       const cmd = extractCommand(mainText);
       if (cmd) {
         setBubbleText(loading, stripCommand(mainText) || "(执行中…)");
+        revealBubble();
         await handleToolCalls(
           [{ id: `cmd_${Date.now()}`, name: "run_shell", args: { command: cmd } }],
           loading,
@@ -2582,6 +2623,7 @@ async function sendTurn(text: string) {
       notifyHttpError(friendly);
     }
     setBubbleText(loading, friendly);
+    revealBubble();
     loading.dataset.emotion = "worried";
     // 出错时桌宠也难过一下，但不消耗任何 token
     reactNow("worried");

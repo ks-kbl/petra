@@ -78,11 +78,31 @@ const autoGreet = pp.buildGreetingPrompt({ ...parts, outputLanguage: "" });
 check("语言为自动时同样不追加提醒", autoGreet === zhGreet);
 
 // ---------- 双保险：system 侧那份也不能丢 ----------
+const antiImitation = "历史里如果有其他语言或方言的回复，那是之前的设置，不要模仿。";
 check(
-  "system 侧指令与 buildLanguageInstruction 一致",
-  pp.proactiveLangInstruction("ja") === jaInstruction,
+  "system 侧指令包含语言要求与防模仿旧语言",
+  pp.proactiveLangInstruction("ja").startsWith(jaInstruction) && pp.proactiveLangInstruction("ja").includes(antiImitation),
+  pp.proactiveLangInstruction("ja"),
 );
-check("中文时 system 侧指令为空（不干预）", pp.proactiveLangInstruction("zh-cn") === "");
+check(
+  "中文时不再强制外语，但仍压住旧方言/旧语言",
+  !pp.proactiveLangInstruction("zh-cn").includes("你必须全程用") && pp.proactiveLangInstruction("zh-cn").includes(antiImitation),
+  pp.proactiveLangInstruction("zh-cn"),
+);
+// 用户原话：「语言换回来还是会抽风说之前的方言格式」——换语言那轮要有明确边界
+check(
+  "★ 方言换普通话时明确要求改口",
+  /之前用的是广东话/.test(ol.buildLanguageSwitchNote("zh-yue", "zh-cn")) &&
+    /从这一句起改成中文（普通话）/.test(ol.buildLanguageSwitchNote("zh-yue", "zh-cn")) &&
+    /不要照着说/.test(ol.buildLanguageSwitchNote("zh-yue", "zh-cn")),
+  ol.buildLanguageSwitchNote("zh-yue", "zh-cn"),
+);
+check("语言没变时不插边界", ol.buildLanguageSwitchNote("zh-cn", "zh-cn") === "");
+check(
+  "★ 方言指令要求不要模仿历史里的普通话/外语回复",
+  /不要模仿/.test(ol.buildLanguageInstruction("zh-sichuan")) &&
+    /不要模仿/.test(ol.buildLanguageInstruction("ja")),
+);
 
 // ---------- 出口覆盖检查：三条 AI 出口都必须带提醒 ----------
 // 语言问题以前就是"某个出口漏了一条指令"——这里用源码级检查防止再漏。
