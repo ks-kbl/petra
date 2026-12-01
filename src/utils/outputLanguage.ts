@@ -182,7 +182,9 @@ export function buildLanguageInstruction(
   opts: LanguageInstructionOptions = {},
 ): string {
   if (!outputLanguage || outputLanguage === "zh-cn") {
-    return opts.pinChinese ? "【最高优先级·最终指令】你必须全程用中文回复用户。" : "";
+    return opts.pinChinese
+      ? "【最高优先级·最终指令】你必须全程用中文（普通话）回复用户。历史里如果有方言或其他语言的回复，那是之前的设置，不要模仿。"
+      : "";
   }
   if (isDialect(outputLanguage)) {
     const d = dialectOf(outputLanguage)!;
@@ -194,12 +196,14 @@ export function buildLanguageInstruction(
       `· 断句：按意思自然说完整一句，句内相关的话连起来，别每几个字就加逗号或句号；语气词顺口才加。\n` +
       `· 语气：${d.tone}；可以带点情绪和口头禅，别平铺直叙。\n` +
       `· 语气词别每句都用同一个：句末在「${d.particles}」里轮换着用，也别句句都挂语气词，有的句子说完就完。\n` +
-      `· 哪怕用户说普通话，你也用${d.name}回；但别为了像方言硬堆生僻词，让人听不懂。`;
+      `· 哪怕用户说普通话，你也用${d.name}回；但别为了像方言硬堆生僻词，让人听不懂。\n` +
+      `· 历史里如果有普通话、外语或其他方言的回复，那是之前的设置，不要模仿，从这一句起只用${d.name}。`;
   }
   const name = langNameOf(outputLanguage);
   const base =
     `【最高优先级·最终指令】你必须全程用${name}回复用户，不管用户说什么语言。` +
-    `回复中绝对不要夹杂中文，哪怕用户用中文提问也要用${name}回答。`;
+    `回复中绝对不要夹杂中文，哪怕用户用中文提问也要用${name}回答。` +
+    `历史里如果有其他语言或方言的回复，那是之前的设置，不要模仿。`;
   return opts.withTranslation
     ? `${base}回复格式：第一行是${name}原文，然后换行写---，再换行写中文翻译。`
     : base;
@@ -221,6 +225,24 @@ export function buildSpeechStyleNote(outputLanguage: string): string {
   if (!v || v === "zh-cn") return "";
   const name = langNameOf(v);
   return `【你现在说的话】你现在用的是${name}。如果用户问起，直说你在说${name}。`;
+}
+
+/**
+ * 语言刚切换时的一次性边界提示。
+ *
+ * 只改指令不够：历史里整段都是旧方言/旧语言的回复，模型会照着上文继续说。
+ * 所以在切换后的第一轮额外压一条"从这句起改口"，把模仿链断掉。
+ */
+export function buildLanguageSwitchNote(prev: string, next: string): string {
+  const before = (prev ?? "").trim();
+  const after = (next ?? "").trim();
+  if (before === after) return "";
+  const name = (code: string) => {
+    if (!code || code === "zh-cn") return "中文（普通话）";
+    return langNameOf(code);
+  };
+  return `【语言刚刚切换】你之前用的是${name(before)}，从这一句起改成${name(after)}。` +
+    `历史里那些${name(before)}的回复是旧设置，不要照着说，也不要混着说。`;
 }
 
 /**

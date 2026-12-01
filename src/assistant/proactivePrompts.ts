@@ -177,7 +177,9 @@ export function buildCardCommentPrompt(card: CardCommentParts, outputLanguage: s
  * 和末尾提醒一起构成双保险：system 里定性，末尾提醒压制最近的中文语境。
  */
 export function proactiveLangInstruction(outputLanguage: string): string {
-  return buildLanguageInstruction(outputLanguage, { withTranslation: true });
+  // 问候/抽卡也读同一份历史：不压一句"别模仿旧语言"，模型会照着上一条方言继续说。
+  const anchor = "历史里如果有其他语言或方言的回复，那是之前的设置，不要模仿。";
+  return [buildLanguageInstruction(outputLanguage, { withTranslation: true }), anchor].filter(Boolean).join("\n");
 }
 
 /** 收尾提醒：非中文时前面补一个换行，中文/自动时返回空串（不改变原有排版） */

@@ -139,6 +139,11 @@ function load(file, dependencies, globals = {}) {
   assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', flash).speakerId, idA);
   assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', plus).speakerId, idB);
   assert.equal(profiles.readTtsVoiceProfile(legacy.tts, 'aliyun', v2).speakerId, '');
+  // 换语言只动 assistant，但朗读必须立刻改口音；以前这里只认 tts 变化。
+  voiceCalls.length = 0;
+  await ctx.applyPanelPatch({ assistant: { outputLanguage: 'zh-yue' } });
+  assert.equal(stored.assistant.outputLanguage, 'zh-yue');
+  assert.equal(voiceCalls.at(-1)?.speakerId, stored.tts.speakerId);
   await ctx.applyPanelPatch({ tts: { speakerIds: { [slotA]: '' } } });
   profiles.hydrateTtsVoiceProfiles(stored);
   assert.equal(stored.tts.speakerId, '', '显式清空的槽在重启后不会被旧值填回');
