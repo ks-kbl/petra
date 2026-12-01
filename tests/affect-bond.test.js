@@ -26,3 +26,17 @@ assert.equal(after.length, 1);
 assert.ok(af.currentMood(after, now).value < -0.5, '说完这句她应该是明显不高兴');
 assert.ok(af.moodLine(after, now).includes('不要你了'), '要答得出"为什么生气"');
 console.log('affect-bond: all assertions passed');
+
+// ---------- 生气也要有不同"样子" ----------
+{
+  const now2 = Date.now();
+  const mk = (kind, intensity) => [{ id: 'x', kind, reason: '你今天说的话', intensity: -intensity, startedAt: now2, halfLifeMin: 90 }];
+  assert.equal(af.angerShape(mk('hurt', 0.9), now2), 'aggrieved', '被真正伤到是委屈');
+  assert.equal(af.angerShape(mk('hurt', 0.5), now2), 'sulk', '被伤到但不重是闷气');
+  assert.equal(af.angerShape(mk('annoyed', 0.5), now2), 'barbed', '只是被惹烦是带刺');
+  assert.equal(af.angerShape([{ id: 'y', kind: 'happy', reason: '夸我', intensity: 0.7, startedAt: now2, halfLifeMin: 60 }], now2), null, '心情好时没有"生气样子"');
+  const line = af.moodLine(mk('hurt', 0.9), now2);
+  assert.match(line, /委屈/, '委屈的说法要真的出现');
+  assert.match(line, /我有点难过/, '委屈允许示弱');
+  assert.match(af.moodLine(mk('annoyed', 0.5), now2), /带刺/);
+}

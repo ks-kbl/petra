@@ -278,6 +278,10 @@ export function sanitizeSpeechText(text: string): string {
     // 语音标签：正常情况由服务端解析掉；万一这次请求退回了标准参数，
     // 标签会被**原样念出来**（"cot text 开心"），所以这里再兜一层
     .replace(/<\/?cot[^>]*>/gi, "")
+    // 情绪标记 [[feel:...]] 只给本地记账用，念出来就是"方括号 feel"
+    .replace(/\[\[\s*feel[^\]]*\]?\]?/gi, "")
+    // [[more]] / [[habit:…]] 同理：这些是本地协议，念出来就是"方括号 more"
+    .replace(/\[\[\s*(?:more|habit)[^\]]*\]?\]?/gi, "")
     // 链接只读文字，不念 URL
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/https?:\/\/\S+/g, "（链接）")

@@ -17,6 +17,10 @@ import { classifyEmotion, classifyAssistantEmotion, moodFallbackEmotion, reactNo
 import type { AssistantProvider } from "../utils/settings";
 import { trackEvent } from "../features/diary/DiaryEventTracker";
 import { loadBond, noteShared, saveBond } from "./bond";
+import { FEEL_MARK_HINT, isNegativeFeel, parseFeelMark } from "./feelMark";
+import { allowedHabits, addHabit, habitsPrompt, parseHabit, type Habit } from "./habits";
+import { hookLine, pickShape, recentRepeatNote, shapeLine, parseMore } from "./replyVariety";
+import { EXPRESSIONS, expressionPrompt, mixedMoodFor, mixedPrompt, stageFromAge, type ExprEmotion } from "./expression";
 import { dailyDraw, hasDrawnToday, getTodayDraw, getCollectionProgress } from "../features/card/DailyCardManager";
 import { loadDiaries, getDiary } from "../features/diary/DiaryManager";
 import { composePersonaAnchor, loadSettings, saveSettings } from "../utils/settings";
@@ -2032,6 +2036,31 @@ async function send(text: string) {
 
 /** 上一轮真正用过的语言：换语言时用它判断要不要压一条"改口"边界 */
 let lastReplyLanguage = "";
+/** 最近几轮她的开头：用来防"每轮同一个腔调" */
+let recentReplyTexts: string[] = [];
+/** 她自己挑的口癖（AI 通过 [[habit:词|理由]] 提出，存本地） */
+const HABIT_KEY = "petra-habits";
+function loadHabits(): Habit[] {
+  try {
+    const raw = localStorage.getItem(HABIT_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter((h) => h && typeof h.word === "string") : [];
+  } catch { return []; }
+}
+function saveHabits(list: Habit[]): void {
+  try { localStorage.setItem(HABIT_KEY, JSON.stringify(list)); } catch { /* 存不下不影响聊天 */ }
+}
+let habitList: Habit[] = loadHabits();
+let turnCount = 0;
+/** 上一轮 AI 自己判断出的情绪（用于选择这一轮的表达方式） */
+let lastFeelKind: string | null = null;
+/** 每个口癖最近一次使用是第几轮（用来算冷却） */
+const habitUsedTurn: Record<string, number> = {};
+function habitAgoMap(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [word, at] of Object.entries(habitUsedTurn)) out[word] = turnCount - at;
+  return out;
+}
 
 /**
  * 从历史里挑出最近一条助手回复，粗略判断它用的是不是方言。
@@ -2053,6 +2082,7 @@ async function lastHistoryLanguage(history: ChatMessage[]): Promise<string> {
 }
 
 async function sendTurn(text: string) {
+  turnCount += 1;
   // 手动发送（回车 / 点「发送」）时如果麦克风还在听，直接取消这一轮：
   // 否则几秒后识别收尾 → onFinal → 把这句**再发一次**。
   // 实测：12:31 点发送把 interim 发了出去，2 秒后 final 回来又发了一遍，
@@ -2352,7 +2382,35 @@ async function sendTurn(text: string) {
         (musicCtx ? "\n\n" + musicCtx : "") +
         (expiredNote ? "\n\n" + expiredNote : "") +
         "\n\n" + turnReplyGuide(turn.intent, turn.replyToGreeting) + "\n\n" + ([presence.note, scopeGuide, memoryOutcomeGuide, switchNote, buildSpeechStyleNote(s.assistant.outputLanguage ?? ""), thinkNote.trim(),
-        // 让 AI 自己决定"哪个词该拖/该重"：它只标位置，毫秒和倍数由本地 DSP 算\n        "【语气标记（可选，用户看不到）】必要时可以用 [拖]词[/拖] 标「这个字拖长一点」、[重]词[/重] 标「这里加重」；一条回复最多 1~2 处，只在真要强调时才用，别解释这些标记。",
+        // 让 AI 自己决定"哪个词该拖/该重"：它只标位置，毫秒和倍数由本地 DSP 算
+        shapeLine(pickShape(turnCount, undefined, lifeRuntime.promptMood())),
+        // 情绪的表达方式：话术 + 声音 + 括号里的动作（三条可同时出现，
+        // 动作写在（）里、朗读会跳过、但用户看得见）
+        (() => {
+          const mood = lifeRuntime.promptMood();
+          // 阶段由"情绪过去多久"推（半衰期仍由人设决定），强度高就用"重"的那种念法
+          const stage = stageFromAge(lifeRuntime.affectAgeRatio());
+          // 优先用 AI 上轮自己标的情绪（17 种都能落到表达表），没有才按心情兜底：
+          // 这样吃醋、内疚、得意、害羞这些也会真的被说出来，而不是只剩生气和开心。
+          const kind = (lastFeelKind ?? "") as ExprEmotion | "";
+          if (kind && Object.prototype.hasOwnProperty.call(EXPRESSIONS, kind)) {
+            const base = expressionPrompt(kind as ExprEmotion, turnCount, stage);
+            const mixed = mood <= -0.55 ? mixedMoodFor(kind, "hurt")
+              : kind === "angry" ? mixedMoodFor("angry", "warm") : undefined;
+            return mixed ? `${base}\n${mixedPrompt(mixed)}` : base;
+          }
+          if (mood <= -0.2) return expressionPrompt(lifeRuntime.upset() ? "angry" : "hurt", turnCount, stage);
+          if (mood >= 0.3) return expressionPrompt("happy", turnCount, stage);
+          return "";
+        })(),
+        recentRepeatNote(recentReplyTexts),
+        hookLine([...loadBond(Date.now()).shared.slice(-2).map((x) => x.detail)], turnCount),
+        habitsPrompt(habitList, habitAgoMap()),
+        "【动作旁白】想加动作就用全角括号写成（歪了歪头）这种，朗读时会跳过、气泡里看得见；一条回复最多一个，没有就不加。",
+        "【连发两条（可选）】如果这句话自然想分成两次说（先一句，再补一句），用 [[more]] 把后半句隔开；用户会看到两条消息。不是每次都分，只在真的顺口时才用。",
+        "【口癖（可选）】如果想给自己定一个新口癖，在回复末尾附 [[habit:词|为什么用它]]，用户看不到；最多提出一个，别每轮都提，最多留三个。",
+        FEEL_MARK_HINT,
+        "【语气标记（可选，用户看不到）】必要时可以用 [拖]词[/拖] 标「这个字拖长一点」、[重]词[/重] 标「这里加重」；一条回复最多 1~2 处，只在真要强调时才用，别解释这些标记。",
         langInstruction].filter(Boolean).join("\n\n"));
 
       let replyLead = "";
@@ -2413,7 +2471,26 @@ async function sendTurn(text: string) {
       const split = splitTranslation(rawText);
       // 台词里可能带 [拖]…[/拖] / [重]…[/重] 韵律标记：显示、入历史、翻译都用剥掉标记的正文；
       // 标记本身由语音那侧解析执行（pushDelta 收到的是流式原文，标记还在）。
-      const mainText = parseProsodyMarks(split.main).plain;
+      // 情绪标记由 AI 自己判断（"这句话有没有伤到我"是语感，关键词表答不了），
+      // 这里剥掉它并记账；关键词表只作为模型没标记时的兜底。
+      const habitParsed = parseHabit(split.main);
+      const feelParsed = parseFeelMark(habitParsed.plain);
+      if (habitParsed.habit) {
+        habitList = addHabit(habitList, habitParsed.habit, Date.now());
+        saveHabits(habitList);
+        void invoke("debug_mark", { msg: `[habit] 新增口癖「${habitParsed.habit.word}」：${habitParsed.habit.reason}` }).catch(() => {});
+      }
+      const moreParsed = parseMore(feelParsed.plain);
+      const mainText = parseProsodyMarks(moreParsed.first).plain;
+      /** 第二条消息（[[more]] 之后那句）；没有就是空串 */
+      const extraText = parseProsodyMarks(moreParsed.second).plain;
+      if (feelParsed.feel) {
+        // 她这轮自己判断的情绪，下一轮就按它选表达方式（17 种都能落到表达表）
+        lastFeelKind = feelParsed.feel.kind;
+        lifeRuntime.applyFeel(feelParsed.feel, text);
+        if (isNegativeFeel(feelParsed.feel.kind)) reactNow("angry", true);
+        void invoke("debug_mark", { msg: `[feel] ${feelParsed.feel.kind} ${feelParsed.feel.intensity}` }).catch(() => {});
+      }
       lastReplyText = mainText;
       let transText = split.trans;
       // 历史里**原文放前面**、中文翻译跟在 `---` 后面。
@@ -2508,6 +2585,19 @@ async function sendTurn(text: string) {
             return t;
           }).catch(() => "")
         : Promise.resolve("");
+
+      // 连发第二条：先出第一条，第二条紧跟着出现（第一条还在屏幕上），
+      // 第一条按自己的阅读时长淡出，第二条继续留着。
+      if (extraText) {
+        window.setTimeout(() => {
+          const second = addBubble("ai", extraText);
+          scheduleFade(second, readingHoldMs(extraText, 5000));
+        }, 600);
+        scheduleFade(loading, readingHoldMs(mainText, 4000));
+      }
+      recentReplyTexts = [...recentReplyTexts, mainText].slice(-6);
+      const usedHabit = habitList.find((h) => mainText.includes(h.word) || extraText.includes(h.word));
+      if (usedHabit) habitUsedTurn[usedHabit.word] = turnCount;
 
       if (speechSync) {
         // 等两件事：①语音真的开口（第一段开始播）；②方言对照回来了。
