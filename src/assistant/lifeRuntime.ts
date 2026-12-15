@@ -20,8 +20,9 @@ import {
   addEvent, angerHalfLife, currentMood, isUpset, looksLikeApology, moodLine, pruneEvents, soften, insultStrength,
   type AffectEvent, type AffectKind,
 } from "./affect";
+import { countsAsQuarrel, countsAsWarm, isNegativeFeel, type FeelKind } from "./feelMark";
 import { applyAffect, decay, defaultFavor, favorLine, toneLine, type Favor } from "./favor";
-import { bondLine, loadBond, noteChat, noteQuarrel, noteReconcile, saveBond } from "./bond";
+import { bondLine, loadBond, noteChat, noteQuarrel, noteReconcile, noteWarm, saveBond } from "./bond";
 import { detectTraits, type RoutineTrait } from "./personaRoutine";
 import { addressLine, addressTier, deriveAddressForms, type AddressForms } from "./address";
 import { depthFor, depthLine, sharpnessLine } from "./depth";
@@ -234,6 +235,56 @@ export function maybeRefuse(text: string, now = Date.now()): string | null {
   return refusalLine(d.style, decision.reason ?? "还在气头上");
 }
 
+/** 情绪的中文提示，写进事件原因里（回答"你为什么生气"时用） */
+const KIND_HINT: Record<string, string> = {
+  angry: "你气的是：", hurt: "你被伤到的是：", sad: "你难过的是：", lonely: "你觉得被冷落的是：",
+  jealous: "你吃醋的是：", guilty: "你内疚的是：", worried: "你担心的是：", tired: "你累的是：",
+  bored: "你觉得无聊的是：",
+};
+
+/**
+ * 应用 AI 自己判断出的情绪标记（feelMark）。
+ *
+ * 为什么以它为主、关键词表为辅：用户原话「应该让AI自己判断这一句话是否需要什么情绪」——
+ * "不要你了"只是例子，真正要区分的是"开玩笑"和"真在伤人"，那是语感，只有模型读得出来。
+ */
+export function applyFeel(
+  feel: { kind: FeelKind; intensity: number; halfLifeMin?: number },
+  userText: string,
+  now = Date.now(),
+): void {
+  const d = load(now);
+  const t = (userText || "").trim();
+  let bond = loadBond(now);
+  if (isNegativeFeel(feel.kind)) {
+    const intensity = Math.max(0.15, Math.min(1, feel.intensity));
+    d.affect = addEvent(d.affect, {
+      id: `${now}:${t.slice(0, 10)}`,
+      kind: feel.kind === "hurt" ? "hurt" : "annoyed",
+      reason: `${KIND_HINT[feel.kind] ?? ""}${t.slice(0, 40)}`.slice(0, 60),
+      intensity: -intensity,
+      startedAt: now,
+      halfLifeMin: Math.max(20, Math.min(1440, Math.round(feel.halfLifeMin ?? angerHalfLife(d.traits, intensity)))),
+    }, now);
+    d.favor = applyAffect(d.favor, -intensity * 0.4, now);
+    if (countsAsQuarrel(feel.kind)) bond = noteQuarrel(bond, t.slice(0, 24), now);
+  } else {
+    const intensity = Math.max(0.15, Math.min(1, feel.intensity));
+    d.affect = addEvent(d.affect, {
+      id: `${now}:${t.slice(0, 10)}`,
+      kind: feel.kind === "warm" || feel.kind === "love" ? "warm" : feel.kind === "proud" ? "proud" : "happy",
+      reason: `${KIND_HINT[feel.kind] ?? ""}${t.slice(0, 40)}`.slice(0, 60),
+      intensity,
+      startedAt: now,
+      halfLifeMin: 60,
+    }, now);
+    d.favor = applyAffect(d.favor, intensity * 0.4, now);
+    if (countsAsWarm(feel.kind)) bond = noteWarm(bond);
+  }
+  saveBond(bond);
+  save();
+}
+
 /** 记一条模型判断出来的情绪（半衰期由模型给，界面不暴露） */
 /**
  * 让模型自己决定"今天能甩几次脸色"（0~4，硬顶 4）。
@@ -390,6 +441,18 @@ export const lifeRuntime = {
   setRefusalCap,
   voiceTone,
   recordAffect,
+  applyFeel,
+  /**
+   * 当前主导情绪过去了多久（1 = 半衰期满）。
+   *
+   * 表达用哪一段语气靠它推：刚起 / 还在 / 快消 / 快好了 / 余波。
+   */
+  affectAgeRatio: (now = Date.now()) => {
+    const { dominant } = currentMood(load(now).affect, now);
+    if (!dominant) return 0;
+    const half = Math.max(5, Math.min(1440, dominant.halfLifeMin));
+    return Math.max(0, (now - dominant.startedAt) / 60000) / half;
+  },
   /** 当前心情值（-1~1），只给内部过滤用，不进 UI */
   promptMood: (now = Date.now()) => currentMood(load(now).affect, now).value,
   /** 正在气头上：问候要走"短、冲、不主动开新话题"分支 */
