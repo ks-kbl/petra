@@ -11,6 +11,12 @@ mod audio;
 mod audio;
 
 mod assistant_memory;
+mod secrets;
+mod feedback;
+mod shell;
+mod chatlog;
+
+pub(crate) use chatlog::read_chat_history_all;
 mod plugins;
 mod websearch;
 
@@ -131,7 +137,7 @@ const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
 /// 启动子进程：Windows 上加 CREATE_NO_WINDOW 防止控制台窗口闪现。
 #[cfg(windows)]
-fn hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn hidden_command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
@@ -140,7 +146,7 @@ fn hidden_command(program: &str) -> std::process::Command {
 
 /// macOS / Linux 没有"控制台窗口闪现"的问题，等价于普通 Command。
 #[cfg(unix)]
-fn hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn hidden_command(program: &str) -> std::process::Command {
     std::process::Command::new(program)
 }
 
@@ -488,7 +494,7 @@ fn log_write_ex(level: &str, verbose: bool, s: &str, emit: bool) {
 }
 
 /// 常规日志（启动信息、状态变化、用户操作）
-fn log_line(s: &str) {
+pub(crate) fn log_line(s: &str) {
     log_write("INFO", false, s);
 }
 
@@ -512,7 +518,7 @@ fn log_warn(s: &str) {
 }
 
 /// 出错了
-fn log_error(s: &str) {
+pub(crate) fn log_error(s: &str) {
     log_write("ERROR", false, s);
 }
 
@@ -777,7 +783,6 @@ fn spawn_memory_sampler() {
         }
     });
 }
-
 
 #[cfg(test)]
 mod log_tests {
@@ -1206,7 +1211,6 @@ fn debug_panic_test() -> Result<(), String> {
     }
 }
 
-
 /// 测试用：写一条 WARN 级别日志（白名单内的会触发橙色提示）。
 /// 仅 debug 构建可用；发布版直接返回错误，不写日志。
 #[tauri::command]
@@ -1312,314 +1316,6 @@ fn read_psd(app: AppHandle, name: String) -> Result<Vec<u8>, String> {
     let file_name = sanitize_psd_name(&name);
     let dir = models_dir(&app)?;
     std::fs::read(dir.join(&file_name)).map_err(|e| e.to_string())
-}
-
-/// 旧版单文件聊天历史：app_data_dir/chat-history.json
-/// 现在只用于「迁移来源」，读写都走 chat_history_dir 里的按天分片。
-pub(crate) fn chat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("chat-history.json"))
-}
-
-/// 聊天历史目录：app_data_dir/chat-history/，一天一个文件（YYYY-MM-DD.json）。
-///
-/// 为什么按天分片：以前是**一个文件装全部历史、每发一条消息整份重写**，
-/// 聊得越久文件越大、每次保存越慢，控制面板也要整份读进来才能显示一天。
-/// 分片之后每轮只重写当天那份（几十 KB），老文件不再被触碰。
-pub(crate) fn chat_history_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let dir = dir.join("chat-history");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-/// 一条消息归属哪一天：优先用 ts（毫秒），没有 ts 的旧消息统一进 "legacy"。
-///
-/// 注意：分片只是**存储**用的边界（按 UTC 日切），界面上的"哪一天"由前端按本地时区
-/// 用 ts 自己算 —— 所以分片日期和界面上的日期不必严格一致，绝不影响显示。
-fn chat_day_key(msg: &serde_json::Value) -> String {
-    let ts = msg.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-    if ts <= 0 {
-        return "legacy".to_string();
-    }
-    let days_since_epoch = (ts / 1000) / 86_400;
-    let (y, m, d) = civil_from_days(days_since_epoch);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// 从"1970-01-01 起的天数"换算成公历年月日（Howard Hinnant 的算法，纯算术不引依赖）
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-static CHAT_HISTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn parse_chat_archive(raw: &str) -> Result<Vec<serde_json::Value>, String> {
-    let messages: Vec<serde_json::Value> = serde_json::from_str(raw)
-        .map_err(|e| format!("聊天历史格式无效，原文件未更改：{e}"))?;
-    if messages.iter().any(|m| !matches!(m.get("role").and_then(|r| r.as_str()), Some("user" | "assistant" | "system" | "tool"))) {
-        return Err("聊天历史包含无效消息，原文件未更改".into());
-    }
-    Ok(messages)
-}
-
-fn write_chat_shard(path: &std::path::Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    let temp = path.with_extension("json.tmp");
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() { let _ = std::fs::remove_file(&temp); }
-    result.map_err(|e| format!("保存聊天历史失败：{e}"))
-}
-
-#[cfg(test)]
-mod chat_archive_tests {
-    use super::*;
-
-    #[test]
-    fn invalid_snapshots_are_not_empty_archives() {
-        for bad in ["", "{", "{}", "[null]", "[{\"role\":\"unknown\"}]"] {
-            assert!(parse_chat_archive(bad).is_err());
-        }
-        assert!(parse_chat_archive("[]").unwrap().is_empty());
-        assert_eq!(parse_chat_archive(r#"[{"role":"user","content":"你好"}]"#).unwrap().len(), 1);
-    }
-}
-
-/// 把旧版单文件历史迁移成按天分片（只在旧文件存在时做一次）
-fn migrate_legacy_chat_history(app: &AppHandle) -> Result<(), String> {
-    let legacy = chat_history_path(app)?;
-    if !legacy.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&legacy).map_err(|e| e.to_string())?;
-    let msgs = parse_chat_archive(&raw)?;
-    let dir = chat_history_dir(app)?;
-    let mut buckets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    for m in msgs {
-        buckets.entry(chat_day_key(&m)).or_default().push(m);
-    }
-    for (day, list) in buckets {
-        let path = dir.join(format!("{day}.json"));
-        // 目标已存在就合并（极少数情况下迁移跑了两遍）
-        let mut merged: Vec<serde_json::Value> = if path.exists() {
-            parse_chat_archive(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?
-        } else {
-            Vec::new()
-        };
-        for msg in list { if !merged.contains(&msg) { merged.push(msg); } }
-        let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
-        write_chat_shard(&path, &text)?;
-    }
-    // 迁移完改名留档，避免下次又迁一遍；出问题也能人工找回
-    let backup = legacy.with_extension("json.bak");
-    std::fs::rename(&legacy, &backup).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// 读取全部聊天历史（按日期升序拼接）。面板和前端都用它。
-pub(crate) fn read_chat_history_all(app: &AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let _guard = CHAT_HISTORY_LOCK.lock().map_err(|_| "聊天历史暂不可用")?;
-    migrate_legacy_chat_history(app)?;
-    let dir = chat_history_dir(app)?;
-    let mut days: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-        .collect();
-    days.sort();
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    for p in days {
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
-                out.extend(list);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// 保存聊天历史（前端传入整份 JSON）：按 ts 拆成每天一个文件写回。
-#[tauri::command]
-fn save_chat_history(app: AppHandle, content: String) -> Result<(), String> {
-    let msgs = parse_chat_archive(&content)?;
-    // 空快照不是清空指令，也不触发迁移。
-    if msgs.is_empty() { return Ok(()); }
-    let _guard = CHAT_HISTORY_LOCK.lock().map_err(|_| "聊天历史暂不可用")?;
-    migrate_legacy_chat_history(&app)?;
-    let dir = chat_history_dir(&app)?;
-    let mut buckets = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
-    for m in msgs { buckets.entry(chat_day_key(&m)).or_default().push(m); }
-    // 先验证将要覆盖的文件，损坏的分片不能被新内容盖掉。
-    for day in buckets.keys() {
-        let path = dir.join(format!("{day}.json"));
-        if path.exists() { parse_chat_archive(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?; }
-    }
-    for (day, list) in buckets {
-        let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
-        write_chat_shard(&dir.join(format!("{day}.json")), &text)?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn clear_chat_history(app: AppHandle) -> Result<(), String> {
-    let _guard = CHAT_HISTORY_LOCK.lock().map_err(|_| "聊天历史暂不可用")?;
-    assistant_memory::clear_inbox(&app)?;
-    let dir = chat_history_dir(&app)?;
-    let legacy = chat_history_path(&app)?;
-    for path in [legacy.with_extension("json.bak"), legacy] {
-        if path.exists() { std::fs::remove_file(path).map_err(|e| e.to_string())?; }
-    }
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_file() && (path.extension().is_some_and(|e| e == "json") || path.to_string_lossy().ends_with(".json.tmp")) {
-            std::fs::remove_file(path).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-/// 读取聊天历史；没有任何记录时返回空字符串（首次运行）。
-#[tauri::command]
-fn load_chat_history(app: AppHandle) -> Result<String, String> {
-    let all = read_chat_history_all(&app)?;
-    if all.is_empty() {
-        return Ok(String::new());
-    }
-    serde_json::to_string(&all).map_err(|e| e.to_string())
-}
-
-/// 把字符串切成"去掉空白/标点后的字符二元组"，用于中文模糊搜索。
-fn search_bigrams(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).collect();
-    chars.windows(2).map(|w| w.iter().collect::<String>()).collect()
-}
-
-/// 搜索完整聊天历史（跨所有按天分片）。
-///
-/// 模型只拿到最近窗口 + 摘要，旧对话需要能主动检索。这里按关键词/中文二元组
-/// 匹配，并返回命中消息前后各一条做上下文；结果由前端当 tool 消息喂给模型。
-#[tauri::command]
-fn search_chat_history(
-    app: AppHandle,
-    query: String,
-    days: Option<u32>,
-    limit: Option<u32>,
-) -> Result<String, String> {
-    use chrono::TimeZone;
-    let all = read_chat_history_all(&app)?;
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Ok("检索词为空。".to_string());
-    }
-    let max = limit.unwrap_or(5).clamp(1, 10) as usize;
-    let now_ms = chrono::Local::now().timestamp_millis();
-    let cutoff = days.unwrap_or(30) as i64 * 24 * 60 * 60 * 1000;
-    let terms: Vec<String> = q.split_whitespace().map(|x| x.to_string()).collect();
-    let query_bigrams = search_bigrams(&q);
-
-    let mut hits: Vec<(i32, usize)> = Vec::new();
-    for (i, m) in all.iter().enumerate() {
-        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-        let ts = m.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-        if cutoff > 0 && ts > 0 && now_ms - ts > cutoff {
-            continue;
-        }
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        if content.trim().is_empty() {
-            continue;
-        }
-        let cleaned = content
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>();
-        let mut score = 0i32;
-        if cleaned.contains(&q) {
-            score += 60;
-        }
-        for term in &terms {
-            let t = term.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-            if !t.is_empty() && cleaned.contains(&t) {
-                score += 12;
-            }
-        }
-        for bg in &query_bigrams {
-            if cleaned.contains(bg) {
-                score += 3;
-            }
-        }
-        if score <= 0 {
-            continue;
-        }
-        if role == "user" {
-            score += 2;
-        }
-        hits.push((score, i));
-    }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| {
-        let ta = all[a.1].get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-        let tb = all[b.1].get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-        tb.cmp(&ta)
-    }));
-    hits.truncate(max);
-    if hits.is_empty() {
-        return Ok(format!("没有找到和「{}」相关的旧对话。", query.trim()));
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!("找到 {} 条和「{}」相关的旧对话：\n", hits.len(), query.trim()));
-    for (n, (_score, idx)) in hits.iter().enumerate() {
-        // 命中消息前后各带一条普通对话，避免模型只看到半句话
-        let start = idx.saturating_sub(1);
-        let end = (*idx + 2).min(all.len());
-        out.push_str(&format!("\n{}. ", n + 1));
-        let mut first = true;
-        for j in start..end {
-            let m = &all[j];
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role != "user" && role != "assistant" {
-                continue;
-            }
-            let ts = m.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-            let time = if ts > 0 {
-                chrono::Local
-                    .timestamp_millis_opt(ts)
-                    .single()
-                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_else(|| "较早".to_string())
-            } else {
-                "较早".to_string()
-            };
-            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let text: String = content.chars().take(500).collect();
-            if first {
-                out.push_str(&format!("[{}]\n", time));
-                first = false;
-            }
-            out.push_str(&format!("{}：{}\n", if role == "user" { "用户" } else { "助理" }, text));
-        }
-    }
-    Ok(out)
 }
 
 /// 读取内置模型 manifest.json（多路径尝试，适配便携版和安装版）
@@ -2141,771 +1837,11 @@ fn get_idle_seconds() -> u64 {
     0
 }
 
-/// 用 Windows DPAPI 加密数据（绑定当前用户，无需额外密钥）。
-#[cfg(windows)]
-fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::LocalFree;
-    use windows::Win32::Security::Cryptography::{
-        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
-    };
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    unsafe {
-        CryptProtectData(
-            &in_blob,
-            windows::core::PCWSTR::null(),
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .map_err(|e| format!("加密失败: {e}"))?;
-        let v = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
-        Ok(v)
-    }
-}
-
-/// 用 Windows DPAPI 解密数据。
-#[cfg(windows)]
-fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::LocalFree;
-    use windows::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
-    };
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .map_err(|e| format!("解密失败: {e}"))?;
-        let v = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
-        Ok(v)
-    }
-}
-
-#[cfg(windows)]
-fn api_key_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("api_key.bin"))
-}
-
-/// 语音 Key 的槽位：火山和阿里云是两家账号，各自的 Key 必须分开存。
-///
-/// 以前只有一个 tts_key.bin：用户在面板里切到百炼，那一格立刻显示「已配置」——
-/// 因为读到的其实是火山的 Key；反过来填了百炼的 Key 又会把火山的冲掉。
-fn tts_key_slot(provider: &str) -> &'static str {
-    if provider.trim() == "aliyun" { "aliyun" } else { "volc" }
-}
-
-#[cfg(windows)]
-fn tts_key_path(app: &AppHandle, provider: &str) -> Result<std::path::PathBuf, String> {
-    // 老用户只存过 tts_key.bin（火山），所以 volc 槽继续用它，不迁移也不丢
-    let name = if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun.bin" } else { "tts_key.bin" };
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join(name))
-}
-
-#[cfg(windows)]
-#[tauri::command]
-fn set_tts_key(app: AppHandle, api_key: String, provider: Option<String>) -> Result<(), String> {
-    let path = tts_key_path(&app, provider.as_deref().unwrap_or(""))?;
-    if api_key.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return Ok(());
-    }
-    let enc = dpapi_protect(api_key.as_bytes())?;
-    std::fs::write(path, enc).map_err(|e| e.to_string())
-}
-
-#[cfg(windows)]
-#[tauri::command]
-fn get_tts_key(app: AppHandle, provider: Option<String>) -> Result<String, String> {
-    let path = tts_key_path(&app, provider.as_deref().unwrap_or(""))?;
-    let enc = std::fs::read(&path).map_err(|_| "".to_string())?;
-    if enc.is_empty() { return Ok("".to_string()); }
-    let dec = dpapi_unprotect(&enc)?;
-    String::from_utf8(dec).map_err(|e| e.to_string())
-}
-
-/// 语音识别（ASR）密钥单独存一份：与聊天密钥、TTS 密钥互不覆盖
-/// （聊天换供应商时不该把语音识别一起清掉，反之亦然）。
-#[cfg(windows)]
-fn asr_key_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("asr_key.bin"))
-}
-
-/// 存 ASR 密钥（Windows/DPAPI）。空字符串 = 清除。
-#[cfg(windows)]
-#[tauri::command]
-fn set_asr_key(app: AppHandle, api_key: String) -> Result<(), String> {
-    if api_key.is_empty() {
-        let _ = std::fs::remove_file(asr_key_path(&app)?);
-        return Ok(());
-    }
-    let enc = dpapi_protect(api_key.as_bytes())?;
-    std::fs::write(asr_key_path(&app)?, enc).map_err(|e| e.to_string())
-}
-
-/// 读**用户自己存的** ASR 密钥（Windows/DPAPI）。没存过、存坏了都返回空串。
-///
-/// 刻意不套内置默认值：这条只用来给设置弹窗回填，绝不能把内置默认 Key 显示到界面上
-/// （否则用户一复制，内置 Key 就流出去被刷额度了）。"能不能用"由 asr_key_ready 回答。
-#[cfg(windows)]
-fn read_stored_asr_key(app: &AppHandle) -> String {
-    let Ok(path) = asr_key_path(app) else { return String::new() };
-    let Ok(enc) = std::fs::read(&path) else { return String::new() };
-    if enc.is_empty() { return String::new(); }
-    // 解密失败也当"没有自己的 Key"：下一步会回退到内置默认值，功能照样能用，
-    // 没必要为此把整条语音链卡死
-    dpapi_unprotect(&enc)
-        .ok()
-        .and_then(|d| String::from_utf8(d).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(windows)]
-#[tauri::command]
-fn get_asr_key(app: AppHandle) -> Result<String, String> {
-    Ok(read_stored_asr_key(&app))
-}
-
-/// 按供应商分槽的 API Key 存储：`{"deepseek":"sk-...","openai":"sk-..."}`。
-type ApiKeyStore = std::collections::BTreeMap<String, String>;
-
-/// 解析存储内容。
-///
-/// 旧版本只存"一整串 Key"（不是 JSON）。升级时把它当成 `__legacy`，用户不需要重新填写；
-/// 之后任意一次保存都会把它归入当时选中的供应商（一份 Key 只可能属于一个）。
-fn api_key_store_parse(raw: &str) -> ApiKeyStore {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return ApiKeyStore::new();
-    }
-    if let Ok(map) = serde_json::from_str::<ApiKeyStore>(raw) {
-        return map;
-    }
-    let mut map = ApiKeyStore::new();
-    map.insert("__legacy".to_string(), raw.to_string());
-    map
-}
-
-fn api_key_store_serialize(map: &ApiKeyStore) -> Result<String, String> {
-    serde_json::to_string(map).map_err(|e| e.to_string())
-}
-
-fn api_key_store_apply(map: &mut ApiKeyStore, scope: &str, api_key: &str) {
-    let scope = if scope.trim().is_empty() { "default" } else { scope.trim() };
-    let key = api_key.trim();
-    if key.is_empty() {
-        map.remove(scope);
-        return;
-    }
-    map.insert(scope.to_string(), key.to_string());
-}
-
-/// 首次读取时的迁移：把旧版单 Key 归到调用方指定的供应商名下。
-///
-/// **不能**在 set_api_key 里顺手删 `__legacy`：那样用户只要先给任意一个供应商存过 Key
-/// （比如新增的 OpenAI），还没被读取过的旧 DeepSeek Key 就被永久删掉了 —— 真实踩过。
-/// 改成"第一次读到某个供应商时才把它领走"，之后它只属于那个供应商。
-fn api_key_store_adopt_legacy(map: &mut ApiKeyStore, scope: &str) -> Option<String> {
-    let scope = scope.trim();
-    if scope.is_empty() {
-        return None;
-    }
-    let legacy = map.remove("__legacy")?;
-    let key = legacy.trim().to_string();
-    if key.is_empty() {
-        return None;
-    }
-    map.insert(scope.to_string(), key.clone());
-    Some(key)
-}
-
-/// 只查槽位，不做旧版兜底（旧版由 adopt_legacy 在读取路径上一次性迁移）
-fn api_key_store_lookup(map: &ApiKeyStore, scope: &str) -> Option<String> {
-    map.get(scope.trim())
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-}
-
-/// 存储 API Key（DPAPI 加密到应用数据目录，不明文存 localStorage）。
-///
-/// `scope` = 供应商 id（deepseek / openai / custom …）。以前只有一份全局 Key，
-/// 切换供应商后旧 Key 会被直接发给新厂商（401，且 Key 泄露给别家）。
-#[cfg(windows)]
-#[tauri::command]
-fn set_api_key(app: AppHandle, scope: String, api_key: String) -> Result<(), String> {
-    let mut map = api_key_store_parse(&read_api_key_store(&app));
-    api_key_store_apply(&mut map, &scope, &api_key);
-    write_api_key_store(&app, &api_key_store_serialize(&map)?)
-}
-
-/// 读取 API Key（DPAPI 解密）。没有该供应商的槽位时，把旧版单 Key 领到当前供应商名下。
-#[cfg(windows)]
-#[tauri::command]
-fn get_api_key(app: AppHandle, scope: String) -> Result<String, String> {
-    let mut map = api_key_store_parse(&read_api_key_store(&app));
-    if let Some(k) = api_key_store_lookup(&map, &scope) {
-        return Ok(k);
-    }
-    if let Some(k) = api_key_store_adopt_legacy(&mut map, &scope) {
-        let _ = write_api_key_store(&app, &api_key_store_serialize(&map).unwrap_or_default());
-        return Ok(k);
-    }
-    Err("未设置 API Key".to_string())
-}
-
-#[cfg(windows)]
-fn read_api_key_store(app: &AppHandle) -> String {
-    let Ok(path) = api_key_path(app) else {
-        return String::new();
-    };
-    let Ok(enc) = std::fs::read(&path) else {
-        return String::new();
-    };
-    dpapi_unprotect(&enc)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(windows)]
-fn write_api_key_store(app: &AppHandle, raw: &str) -> Result<(), String> {
-    let enc = dpapi_protect(raw.as_bytes())?;
-    std::fs::write(api_key_path(app)?, enc).map_err(|e| e.to_string())
-}
-
-/// macOS 上 API Key 存 Keychain（通用密码项），不落盘、也不写 localStorage。
-/// 服务名用应用的 bundle identifier，与 tauri.conf.json 的 identifier 对齐。
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "com.wumiu.petra.apikey";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_ACCOUNT: &str = "petra";
-
-/// TTS 与聊天 API Key 使用不同的 Keychain 项，互不覆盖。
-#[cfg(target_os = "macos")]
-const TTS_KEYCHAIN_SERVICE: &str = "com.wumiu.petra.ttskey";
-
-/// TTS 在钥匙串里的账户名：火山/百炼各一条，互不覆盖
-#[cfg(target_os = "macos")]
-fn tts_secret_account(provider: &str) -> &'static str {
-    if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" }
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn set_tts_key(api_key: String, provider: Option<String>) -> Result<(), String> {
-    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
-    // 与聊天密钥一致：参数直接传给 security，不经过 shell，也不记录密钥。
-    // 空字符串保存为空值，表示用户已清除 TTS 密钥。
-    let status = hidden_command("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            account,
-            "-s",
-            TTS_KEYCHAIN_SERVICE,
-            "-w",
-            api_key.as_str(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("写入 TTS 钥匙串失败: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("写入 TTS 钥匙串失败（security 退出码 {status}）"))
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn get_tts_key(provider: Option<String>) -> Result<String, String> {
-    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
-    let out = hidden_command("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-a",
-            account,
-            "-s",
-            TTS_KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .map_err(|e| format!("读取 TTS 钥匙串失败: {e}"))?;
-    if !out.status.success() {
-        return Err("未设置 TTS API Key 或钥匙串不可用".to_string());
-    }
-    String::from_utf8(out.stdout)
-        .map(|key| key.trim().to_string())
-        .map_err(|_| "TTS API Key 编码无效".to_string())
-}
-
-/// 语音识别（ASR）用独立的 Keychain 项，与聊天密钥、TTS 密钥互不覆盖。
-#[cfg(target_os = "macos")]
-const ASR_KEYCHAIN_SERVICE: &str = "com.wumiu.petra.asrkey";
-
-/// 存 ASR 密钥（macOS/Keychain）。空字符串 = 删掉该项。
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn set_asr_key(_app: AppHandle, api_key: String) -> Result<(), String> {
-    if api_key.is_empty() {
-        // 删除不存在的项会返回非零，这里按"清干净了"看待，不打扰用户
-        let _ = hidden_command("/usr/bin/security")
-            .args([
-                "delete-generic-password",
-                "-a",
-                KEYCHAIN_ACCOUNT,
-                "-s",
-                ASR_KEYCHAIN_SERVICE,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        return Ok(());
-    }
-    let status = hidden_command("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-s",
-            ASR_KEYCHAIN_SERVICE,
-            "-w",
-            api_key.as_str(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("写入语音识别钥匙串失败: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("写入语音识别钥匙串失败（security 退出码 {status}）"))
-    }
-}
-
-/// 读**用户自己存的** ASR 密钥（macOS/Keychain）。没存过返回空串，见 Windows 版注释。
-#[cfg(target_os = "macos")]
-fn read_stored_asr_key(_app: &AppHandle) -> String {
-    hidden_command("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-s",
-            ASR_KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn get_asr_key(app: AppHandle) -> Result<String, String> {
-    Ok(read_stored_asr_key(&app))
-}
-
-/// 存储 API Key 到 Keychain（-U 表示已存在就更新，避免堆出重复项）。
-///
-/// 参数以数组传给 security，不经过 shell，key 里的特殊字符不会被展开；
-/// 全程不把 key 写进日志。
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn set_api_key(scope: String, api_key: String) -> Result<(), String> {
-    let mut map = api_key_store_parse(&read_api_key_store());
-    api_key_store_apply(&mut map, &scope, &api_key);
-    write_api_key_store(&api_key_store_serialize(&map)?)
-}
-
-/// 从 Keychain 读取 API Key（-w 只输出密码本身，不带其它字段）。
-///
-/// 存的内容是"供应商 → Key"的 JSON；旧版本存的是裸 Key，由 api_key_store_parse 兼容。
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn get_api_key(scope: String) -> Result<String, String> {
-    let mut map = api_key_store_parse(&read_api_key_store());
-    if let Some(k) = api_key_store_lookup(&map, &scope) {
-        return Ok(k);
-    }
-    if let Some(k) = api_key_store_adopt_legacy(&mut map, &scope) {
-        let _ = write_api_key_store(&api_key_store_serialize(&map).unwrap_or_default());
-        return Ok(k);
-    }
-    Err("未设置 API Key".to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn read_api_key_store() -> String {
-    let out = hidden_command("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn write_api_key_store(raw: &str) -> Result<(), String> {
-    let status = hidden_command("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-            raw,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("写入钥匙串失败: {e}"))?;
-    if status.success() {
-        log_line("set_api_key: 已写入 Keychain");
-        Ok(())
-    } else {
-        Err(format!("写入钥匙串失败（security 退出码 {status}）"))
-    }
-}
-
-/// Linux 上 API Key 的两条存储路径：
-///   1. 桌面 Secret Service（secret-tool 命令行）—— GNOME Keyring / KWallet 提供，
-///      按用户登录密钥环加密，语义上最接近 Windows DPAPI / macOS Keychain；
-///   2. 退化到 ~/.config/petra/api_key（权限 600）—— 明文，只是"不给同机其它用户读"。
-///
-/// 为什么必须留退路：Secret Service 依赖桌面组件在运行，纯 Wayland 合成器 + 自建会话、
-/// SSH 里启动、或根本没装 keyring 时都不可用。这正是 Linux 与 Windows/macOS 的实质差别：
-/// 前两者有操作系统级、必然存在的每用户密钥保护（DPAPI 绑定登录凭据、Keychain 由
-/// securityd 托管），Linux 没有等价的统一保证，所以只能"能加密就加密，不能就 600 明文"，
-/// 并如实写进日志。
-#[cfg(target_os = "linux")]
-const SECRET_TOOL_SERVICE: &str = "petra";
-#[cfg(target_os = "linux")]
-const SECRET_TOOL_ACCOUNT: &str = "api_key";
-
-/// API Key 的降级落盘位置：$XDG_CONFIG_HOME/petra/api_key（默认 ~/.config/petra/api_key）。
-#[cfg(target_os = "linux")]
-fn linux_key_file(name: &str) -> Result<std::path::PathBuf, String> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
-        _ => std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| "无法确定配置目录（HOME 未设置）".to_string())?
-            .join(".config"),
-    };
-    Ok(base.join("petra").join(name))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_api_key_file() -> Result<std::path::PathBuf, String> {
-    linux_key_file("api_key")
-}
-
-/// 语音识别密钥的降级落盘位置：~/.config/petra/asr_key（同样 600 权限）。
-#[cfg(target_os = "linux")]
-fn linux_asr_key_file() -> Result<std::path::PathBuf, String> {
-    linux_key_file("asr_key")
-}
-
-/// TTS 密钥的降级落盘位置：~/.config/petra/tts_key（同样 600 权限）。
-#[cfg(target_os = "linux")]
-fn linux_tts_key_file(provider: &str) -> Result<std::path::PathBuf, String> {
-    // 火山沿用老文件名，百炼单独一个，两边互不覆盖
-    linux_key_file(if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" })
-}
-
-/// 从 Secret Service 读密码：键不存在、keyring 没运行、secret-tool 没装都返回 None。
-#[cfg(target_os = "linux")]
-fn secret_tool_lookup_for(account: &str) -> Option<String> {
-    let out = hidden_command("secret-tool")
-        .args([
-            "lookup",
-            "service",
-            SECRET_TOOL_SERVICE,
-            "username",
-            account,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn secret_tool_lookup() -> Option<String> {
-    secret_tool_lookup_for(SECRET_TOOL_ACCOUNT)
-}
-
-/// 把密码写进 Secret Service：值走 stdin，不经过 shell，也不会出现在进程命令行里。
-#[cfg(target_os = "linux")]
-fn secret_tool_store_for(account: &str, label: &str, secret: &str) -> bool {
-    let spawned = hidden_command("secret-tool")
-        .args([
-            "store",
-            &format!("--label={label}"),
-            "service",
-            SECRET_TOOL_SERVICE,
-            "username",
-            account,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut child) = spawned else {
-        return false;
-    };
-    if let Some(mut si) = child.stdin.take() {
-        // 写完就 drop，关掉管道；否则 secret-tool 会一直等 EOF
-        let _ = si.write_all(secret.as_bytes());
-    }
-    matches!(child.wait(), Ok(s) if s.success())
-}
-
-#[cfg(target_os = "linux")]
-fn secret_tool_store(api_key: &str) -> bool {
-    secret_tool_store_for(SECRET_TOOL_ACCOUNT, "Petra API Key", api_key)
-}
-
-/// 把密钥写进 600 权限文件（Secret Service 不可用时的退路）。
-/// 抽出来是因为 API Key 和语音识别密钥走完全一样的落盘语义。
-#[cfg(target_os = "linux")]
-fn write_private_file(path: &std::path::Path, secret: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // mode(0o600) 让文件从出现的第一刻起就只有本用户可读写，
-        // 避免"先创建、再 chmod"之间那段可被同机其它用户读到的窗口。
-        // 注意：文件已存在时 open 的 mode 不生效，所以下面再补一次 set_permissions。
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("写入密钥失败: {e}"))?;
-        f.write_all(secret.as_bytes())
-            .map_err(|e| format!("写入密钥失败: {e}"))?;
-    }
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// 语音识别的 Secret Service 账号名，与聊天密钥分开存。
-#[cfg(target_os = "linux")]
-const ASR_SECRET_ACCOUNT: &str = "asr_key";
-
-/// 存 ASR 密钥（Linux）：优先 Secret Service，失败落 600 权限文件。
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn set_asr_key(_app: AppHandle, api_key: String) -> Result<(), String> {
-    let path = linux_asr_key_file()?;
-    if api_key.is_empty() {
-        // 同 set_tts_key：清空时必须无条件删降级文件，否则 get_asr_key 会把旧 Key 读回来
-        let _ = secret_tool_store_for(ASR_SECRET_ACCOUNT, "Petra ASR Key", "");
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
-    }
-    if secret_tool_store_for(ASR_SECRET_ACCOUNT, "Petra ASR Key", &api_key) {
-        let _ = std::fs::remove_file(&path);
-        log_line("set_asr_key: 已写入 Secret Service");
-        return Ok(());
-    }
-    write_private_file(&path, &api_key)?;
-    log_line("set_asr_key: Secret Service 不可用，已写入 ~/.config/petra/asr_key（权限 600）");
-    Ok(())
-}
-
-/// 读**用户自己存的** ASR 密钥（Linux）：先 Secret Service，再降级文件，都没有返回空串。
-#[cfg(target_os = "linux")]
-fn read_stored_asr_key(_app: &AppHandle) -> String {
-    if let Some(v) = secret_tool_lookup_for(ASR_SECRET_ACCOUNT) {
-        return v;
-    }
-    linux_asr_key_file()
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn get_asr_key(app: AppHandle) -> Result<String, String> {
-    Ok(read_stored_asr_key(&app))
-}
-
-/// TTS 密钥的 Secret Service 账户名（与 api_key / asr_key 分开存，互不覆盖）。
-#[cfg(target_os = "linux")]
-fn tts_secret_account(provider: &str) -> &'static str {
-    if tts_key_slot(provider) == "aliyun" { "tts_key_aliyun" } else { "tts_key" }
-}
-
-/// 存 TTS 密钥（Linux）：优先 Secret Service，失败落 600 权限文件。
-///
-/// 之前 **Linux 上根本没有 set_tts_key / get_tts_key**，但 generate_handler! 是
-/// 三平台共享的列表 —— Linux 目标会直接报 "cannot find function"。这个缺口
-/// 只有真正在 Linux 上编译才会暴露，所以一直没被发现。
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn set_tts_key(_app: AppHandle, api_key: String, provider: Option<String>) -> Result<(), String> {
-    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
-    let path = linux_tts_key_file(provider.as_deref().unwrap_or(""))?;
-    if api_key.is_empty() {
-        // 清空时必须**无条件**删掉降级文件：secret_tool_lookup_for 会把空值过滤成 None，
-        // 于是 get_tts_key 会回落读这个文件，把刚清掉的旧 Key 又"复活"出来
-        // （以前只在 keyring 写入失败时才删）。
-        let _ = secret_tool_store_for(account, "Petra TTS Key", "");
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
-    }
-    if secret_tool_store_for(account, "Petra TTS Key", &api_key) {
-        let _ = std::fs::remove_file(&path);
-        log_line("set_tts_key: 已写入 Secret Service");
-        return Ok(());
-    }
-    write_private_file(&path, &api_key)?;
-    log_line("set_tts_key: Secret Service 不可用，已写入 ~/.config/petra/tts_key（权限 600）");
-    Ok(())
-}
-
-/// 读 TTS 密钥（Linux）：先 Secret Service，再降级文件。
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn get_tts_key(_app: AppHandle, provider: Option<String>) -> Result<String, String> {
-    let account = tts_secret_account(provider.as_deref().unwrap_or(""));
-    if let Some(v) = secret_tool_lookup_for(account) {
-        return Ok(v);
-    }
-    let path = linux_tts_key_file(provider.as_deref().unwrap_or(""))?;
-    let v = std::fs::read_to_string(&path).map_err(|_| "未设置 TTS Key".to_string())?;
-    let v = v.trim().to_string();
-    if v.is_empty() {
-        return Err("未设置 TTS Key".to_string());
-    }
-    Ok(v)
-}
-
-/// 存储 API Key（Linux）：优先 Secret Service，失败落 600 权限文件。
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn set_api_key(scope: String, api_key: String) -> Result<(), String> {
-    let mut map = api_key_store_parse(&read_api_key_store());
-    api_key_store_apply(&mut map, &scope, &api_key);
-    write_api_key_store(&api_key_store_serialize(&map)?)
-}
-
-/// 读取 API Key（Linux）：先 Secret Service，再降级文件。
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn get_api_key(scope: String) -> Result<String, String> {
-    let mut map = api_key_store_parse(&read_api_key_store());
-    if let Some(k) = api_key_store_lookup(&map, &scope) {
-        return Ok(k);
-    }
-    if let Some(k) = api_key_store_adopt_legacy(&mut map, &scope) {
-        let _ = write_api_key_store(&api_key_store_serialize(&map).unwrap_or_default());
-        return Ok(k);
-    }
-    Err("未设置 API Key".to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn read_api_key_store() -> String {
-    if let Some(v) = secret_tool_lookup() {
-        return v;
-    }
-    let Ok(path) = linux_api_key_file() else {
-        return String::new();
-    };
-    std::fs::read_to_string(&path).unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-fn write_api_key_store(raw: &str) -> Result<(), String> {
-    if secret_tool_store(raw) {
-        // 成功写进 keyring 时顺手清掉旧的降级文件，避免留下两个不一致的副本
-        if let Ok(path) = linux_api_key_file() {
-            let _ = std::fs::remove_file(&path);
-        }
-        log_line("set_api_key: 已写入 Secret Service");
-        return Ok(());
-    }
-    write_private_file(&linux_api_key_file()?, raw)?;
-    log_line("set_api_key: Secret Service 不可用，已写入 ~/.config/petra/api_key（权限 600）");
-    Ok(())
-}
-
 /// 本次启动日志的起始偏移（setup 时记录 pet.log 现有大小，反馈只取本次启动后的日志）。
 static LOG_START_OFFSET: OnceLock<u64> = OnceLock::new();
 
 /// 收集环境信息。
-fn collect_env_info(app: &AppHandle) -> String {
+pub(crate) fn collect_env_info(app: &AppHandle) -> String {
     let mut out = String::new();
     out.push_str(&format!("时间: {}\n", chrono_now()));
     out.push_str(&format!("OS: {}\n", os_description()));
@@ -2922,7 +1858,7 @@ fn collect_env_info(app: &AppHandle) -> String {
 }
 
 /// 只取本次启动后的日志（从 LOG_START_OFFSET 到文件末尾）。
-fn collect_session_log() -> String {
+pub(crate) fn collect_session_log() -> String {
     let Some(dir) = LOG_DIR.get() else {
         return "（无日志）\n".into();
     };
@@ -2953,185 +1889,6 @@ fn truncate_log(text: &str) -> String {
     )
 }
 
-/// 轻量混淆解密：XOR + 位置偏移（非密码学强度，仅防止明文散落在二进制/源码中）。
-const SMTP_KEY: &[u8] = b"p3t_smtp_aozora_2026";
-fn xdecrypt(cipher: &[u8]) -> String {
-    let bytes: Vec<u8> = cipher
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ SMTP_KEY[i % SMTP_KEY.len()] ^ (i as u8 & 0xFF))
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// SMTP 反馈配置：敏感字段（授权码/邮箱）以加密字节内嵌，运行时解密。
-/// 加密生成方式见 scripts/enc-smtp.py（更新配置后需重新生成密文）。
-struct SmtpConfig {
-    smtp_server: String,
-    port: u16,
-    username: String,
-    auth_code: String,
-    to_email: String,
-    /// 第二个收件人（可选，留空则只发 to_email）。
-    /// 放在 Bcc：两个收件人互相看不到对方地址，回复也各回各的。
-    to_email2: String,
-}
-
-impl SmtpConfig {
-    fn load() -> Self {
-        Self {
-            smtp_server: xdecrypt(&[
-                3, 95, 2, 44, 89, 89, 68, 68, 121, 11, 10, 28,
-            ]),
-            port: 465,
-            username: xdecrypt(&[
-                7, 71, 27, 53, 2, 91, 74, 70, 23, 89, 83, 66, 77, 28, 0, 61,
-            ]),
-            auth_code: xdecrypt(&[
-                33, 122, 28, 63, 17, 11, 69, 59, 38, 49, 15, 21,
-                9, 29, 1, 26,
-            ]),
-            to_email: xdecrypt(&[
-                65, 10, 69, 110, 65, 91, 65, 71, 103, 94, 37, 0, 18, 81, 12, 63, 79,
-            ]),
-            // 第二个收件人（走 Bcc，两个收件人互相看不到）：
-            // 用 scripts/enc-smtp.py --to2 <地址> 重新生成密文
-            to_email2: xdecrypt(&[
-                42, 69, 28, 111, 68, 94, 64, 66, 102, 94, 87, 67,
-                85, 63, 0, 37, 86, 77, 79, 74, 15, 8, 1, 39,
-                6,
-            ]),
-        }
-    }
-}
-
-impl SmtpConfig {
-    /// 去掉空值后的实际收件人（最多两个）
-    fn recipients(&self) -> Vec<String> {
-        [self.to_email.trim(), self.to_email2.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
-    }
-}
-
-/// 组装反馈邮件。抽成独立函数，方便单测「两个收件人是否都进了信封」。
-fn build_feedback_email(cfg: &SmtpConfig, subject: String, body: String) -> Result<lettre::Message, String> {
-    use lettre::message::Mailbox;
-    use lettre::Message;
-
-    let parse = |addr: &str| {
-        addr.parse::<Mailbox>()
-            .map_err(|e| format!("收件邮箱无效（{addr}）：{e}"))
-    };
-    let recipients = cfg.recipients();
-    let (first, rest) = recipients.split_first().ok_or("没有配置收件邮箱")?;
-
-    // lettre 的 .to() / .bcc() 是"有则追加"（MessageBuilder::mailbox → join_mailboxes），
-    // 所以连续调用就能把多个收件人都放进信封；第一个进 To，其余走 Bcc（互相看不到地址）。
-    let mut builder = Message::builder()
-        .from(
-            format!("<{}>", cfg.username)
-                .parse::<Mailbox>()
-                .map_err(|e| format!("发件邮箱无效（{}）：{e}", cfg.username))?,
-        )
-        .to(parse(first)?)
-        .subject(subject);
-    for addr in rest {
-        builder = builder.bcc(parse(addr)?);
-    }
-    builder.body(body).map_err(|e| e.to_string())
-}
-
-/// 组织一份反馈文本（用户描述 + 环境信息 + 本次启动日志）。
-/// 邮件发送、桌面导出、前端「复制」都用它，保证三处内容一致。
-fn compose_feedback_text(app: &AppHandle, message: &str) -> String {
-    let msg = message.trim();
-    format!(
-        "用户反馈：\n{}\n\n{}\n=== 本次启动日志 ===\n{}",
-        if msg.is_empty() { "（未填写问题描述）" } else { msg },
-        collect_env_info(app),
-        collect_session_log(),
-    )
-}
-
-/// 把 SMTP 原始错误翻译成用户能看懂、能行动的一句话。
-fn describe_smtp_error(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    // 163/QQ 邮箱的"授权码"会被重置或过期，服务器回 535 —— 这是最常见的失效原因
-    if raw.contains("535") || lower.contains("authentication") {
-        "邮箱授权码失效（服务器拒绝认证），已改用桌面文件导出".into()
-    } else if lower.contains("timeout") || lower.contains("timed out") || lower.contains("connect") {
-        "连不上邮件服务器（网络或代理问题），已改用桌面文件导出".into()
-    } else {
-        format!("发送失败: {raw}")
-    }
-}
-
-/// 反馈文本（前端「复制」用，不写文件、不发邮件）
-#[tauri::command]
-fn feedback_text(app: AppHandle, message: String) -> String {
-    compose_feedback_text(&app, &message)
-}
-
-/// 飞书自定义机器人：用户反馈直接推送到 QQ 群对应讨论群。
-const FEISHU_WEBHOOK: &str = "https://open.feishu.cn/open-apis/bot/v2/hook/4443ab4f-eb1a-4ba8-a007-ad9905698482";
-const FEISHU_SECRET: &str = "hTBaQ11bX5YqSU8G0L6wXb";
-
-/// 发送反馈：用户问题描述 + 环境信息 + 本次启动日志，通过飞书自定义机器人推送到群里。
-#[tauri::command]
-async fn send_feedback(app: AppHandle, message: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-        use base64::Engine;
-        type HmacSha256 = Hmac<Sha256>;
-
-        let body = compose_feedback_text(&app, &message);
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs().to_string())
-            .unwrap_or_default();
-
-        // 飞书机器人签名：HMAC-SHA256(key="<timestamp>\n<secret>", msg=空) → base64
-        let string_to_sign = format!("{timestamp}\n{FEISHU_SECRET}");
-        let mut mac = HmacSha256::new_from_slice(string_to_sign.as_bytes())
-            .map_err(|e| format!("签名初始化失败: {e}"))?;
-        let sign = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-
-        let payload = serde_json::json!({
-            "timestamp": timestamp,
-            "sign": sign,
-            "msg_type": "text",
-            "content": { "text": body }
-        });
-
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP 客户端失败: {e}"))?;
-
-        log_line("send_feedback: 推送飞书群…");
-        let resp = client
-            .post(FEISHU_WEBHOOK)
-            .json(&payload)
-            .send()
-            .map_err(|e| format!("连不上飞书: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if status.is_success() && text.contains("\"code\":0") {
-            log_line("send_feedback: 飞书已投递");
-            Ok("反馈已发送，感谢！".into())
-        } else {
-            log_error(&format!("send_feedback 飞书失败: {status} {text}"));
-            Err(format!("发送失败: {text}"))
-        }
-    })
-    .await
-    .map_err(|e| format!("后台任务失败: {e}"))?
-}
-
 fn chrono_now() -> String {
     // 毫秒级时间戳，避免同秒多次导出互相覆盖
     let ms = std::time::SystemTime::now()
@@ -3140,11 +1897,6 @@ fn chrono_now() -> String {
         .unwrap_or(0);
     format!("ts{ms}")
 }
-
-/// 桌面目录：Windows 是 %USERPROFILE%\Desktop，macOS/Linux 是 $HOME/Desktop。
-/// 取不到时退回临时目录，保证导出不会因为环境异常而失败。
-///
-/// Linux 理论上应读 XDG user-dirs 的 XDG_DESKTOP_DIR（桌面目录可能被本地化成
 
 /// 把一张生成的图片存到桌面，返回绝对路径。
 ///
@@ -3156,77 +1908,7 @@ fn save_desktop_image(name_hint: String, base64: String) -> Result<String, Strin
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64.as_bytes())
         .map_err(|e| format!("图片数据解码失败：{e}"))?;
-    write_desktop_image(&bytes, "png", &name_hint)
-}
-
-/// 从 URL 下载图片并存到桌面。
-///
-/// 为什么不放心让 WebView 去 fetch：生图返回的地址常在 Cloudflare R2 这类对象存储上，
-/// 没有 CORS 头，网页里 `fetch()` 直接报 **Failed to fetch**；而且图片动辄 2~3MB、要下
-/// 半分钟。交给 Rust（reqwest，无 CORS 约束、超时可控）最稳。
-#[tauri::command]
-async fn save_image_from_url(url: String, name_hint: String) -> Result<String, String> {
-    if url.trim().is_empty() {
-        return Err("图片地址是空的".into());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
-    let resp = client
-        .get(url.trim())
-        .send()
-        .await
-        .map_err(|e| format!("下载图片失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载图片失败：HTTP {}", resp.status()));
-    }
-    let ext = match resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-    {
-        t if t.contains("jpeg") => "jpg",
-        t if t.contains("webp") => "webp",
-        _ => "png",
-    };
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取图片数据失败：{e}"))?;
-    write_desktop_image(&bytes, ext, &name_hint)
-}
-
-/// 由 Rust 代替 WebView 发一次 JSON POST（聊天请求的兜底通道）。
-///
-/// 为什么要它：WebView 里的 `fetch` 偶尔会直接报 `Failed to fetch` —— 同一时刻
-/// Rust 侧的 reqwest 却能正常访问（天气、歌词都是 Rust 发的）。原因五花八门：
-/// 中转站的 CORS/证书链、Chromium 的 TLS 策略、连接被中间设备掐断…… 与其逐个排查，
-/// 不如在网页端彻底失败时用 Rust 再发一次——**同一份请求体、同一个 Key**，能通就行。
-///
-/// 返回 `{ status, body }`；HTTP 非 2xx 也算成功返回（交给前端按状态码解释）。
-#[tauri::command]
-async fn http_post_json(
-    url: String,
-    headers: Vec<Vec<String>>,
-    body: String,
-    timeout_secs: Option<u64>,
-) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs.unwrap_or(120)))
-        .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
-    let mut req = client.post(url.trim()).body(body);
-    for pair in headers {
-        if pair.len() == 2 {
-            req = req.header(pair[0].as_str(), pair[1].as_str());
-        }
-    }
-    let resp = req.send().await.map_err(|e| format!("Rust 侧请求失败：{e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.map_err(|e| format!("读取响应失败：{e}"))?;
-    Ok(serde_json::json!({ "status": status, "body": text }))
+    shell::write_desktop_image(&bytes, "png", &name_hint)
 }
 
 /// 把文本文件读成纯字符串（拖拽文件到对话框时用；超过 200KB 截断）。
@@ -3298,72 +1980,7 @@ fn copy_to_desktop(path: String) -> Result<String, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("Petra")
         .to_string();
-    write_desktop_image(&bytes, &ext, &stem)
-}
-
-/// 把图片字节写到桌面（文件名 `提示-时间戳.ext`，重名自动加序号）
-fn write_desktop_image(bytes: &[u8], ext: &str, name_hint: &str) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("生成的图片是空的".into());
-    }
-    let dir = desktop_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建桌面目录失败：{e}"))?;
-
-    // 文件名：用户给的提示（可选）+ 时间戳；去掉路径分隔符与 Windows 非法字符
-    let now = chrono::Local::now();
-    let stem_hint: String = name_hint
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .take(40)
-        .collect();
-    let stem = if stem_hint.is_empty() {
-        format!("Petra-{}", now.format("%Y%m%d-%H%M%S"))
-    } else {
-        format!("{}-{}", stem_hint, now.format("%Y%m%d-%H%M%S"))
-    };
-    let mut path = dir.join(format!("{stem}.{ext}"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{stem}-{n}.{ext}"));
-        n += 1;
-    }
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入图片失败：{e}"))?;
-    log_line(&format!("[image] 已保存 {} ({} bytes)", path.display(), bytes.len()));
-    Ok(path.to_string_lossy().to_string())
-}
-
-/// "桌面"或其它名字），但那要多解析一个配置文件；导出功能只在桌面上放一份文件，
-/// 退回 $HOME/Desktop 的收益/成本比更好，且与 macOS 版行为一致。
-#[cfg(windows)]
-fn desktop_dir() -> std::path::PathBuf {
-    // 必须问系统：用户很可能把"桌面"挪到了别的盘（这台机器就是 D:\桌面）、
-    // 或者被 OneDrive 重定向成 OneDrive\\桌面。直接拼 %USERPROFILE%\\Desktop 会
-    // 写到一个**不是桌面**的目录里，用户根本看不见文件。
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT};
-    unsafe {
-        if let Ok(psz) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
-            let p = psz.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(psz.0 as *const _));
-            if !p.trim().is_empty() {
-                return std::path::PathBuf::from(p);
-            }
-        }
-    }
-    // 兜底：还是老办法（系统接口异常时至少能落个地方）
-    std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Desktop"))
-        .unwrap_or_else(std::env::temp_dir)
-}
-
-#[cfg(not(windows))]
-fn desktop_dir() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Desktop"))
-        .unwrap_or_else(std::env::temp_dir)
+    shell::write_desktop_image(&bytes, &ext, &stem)
 }
 
 /// 把一段文本写到桌面的文件里（目前用于日记导出），返回文件路径。
@@ -3382,7 +1999,7 @@ fn export_text_to_desktop(file_name: String, text: String) -> Result<String, Str
     if safe.is_empty() || safe.starts_with('.') || safe == "." || safe == ".." {
         safe = format!("petra-导出-{}.txt", chrono_now());
     }
-    let desktop = desktop_dir();
+    let desktop = shell::desktop_dir();
     let path = desktop.join(&safe);
     log_line(&format!("导出到桌面: {}", path.display()));
     std::fs::write(&path, text).map_err(|e| format!("写入失败: {e}"))?;
@@ -3392,8 +2009,8 @@ fn export_text_to_desktop(file_name: String, text: String) -> Result<String, Str
 /// 导出反馈文本到桌面文件（含用户描述 + 环境信息 + 本次启动日志），返回文件路径。
 #[tauri::command]
 fn export_feedback(app: AppHandle, message: String) -> Result<String, String> {
-    let text = compose_feedback_text(&app, &message);
-    let desktop = desktop_dir();
+    let text = feedback::compose_feedback_text(&app, &message);
+    let desktop = shell::desktop_dir();
     let name = format!("live2d-pet-反馈_{}.txt", chrono_now());
     let path = desktop.join(&name);
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
@@ -5266,7 +3883,7 @@ fn asr_key_or_default(stored: String) -> String {
 /// - `masked`：掩码，例如 `sk-df****gzoa`，仅供界面显示"已配置"
 #[tauri::command]
 fn asr_key_info(app: AppHandle) -> serde_json::Value {
-    let own = read_stored_asr_key(&app);
+    let own = secrets::read_stored_asr_key(&app);
     let builtin = DEFAULT_ASR_KEY.trim().to_string();
     let (key, from_builtin) = if !own.trim().is_empty() {
         (own, false)
@@ -5303,7 +3920,7 @@ fn asr_model_name() -> String {
 
 #[tauri::command]
 fn asr_key_ready(app: AppHandle) -> bool {
-    !asr_key_or_default(read_stored_asr_key(&app)).is_empty()
+    !asr_key_or_default(secrets::read_stored_asr_key(&app)).is_empty()
 }
 
 // =============== 麦克风权限（Windows 的隐私开关） ===============
@@ -5602,7 +4219,7 @@ const ASR_MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 async fn asr_transcribe(app: AppHandle, audio: String) -> Result<String, String> {
     use base64::Engine as _;
     // 用户自己的 Key 优先，其次编译期注入的内置默认 Key
-    let api_key = asr_key_or_default(read_stored_asr_key(&app));
+    let api_key = asr_key_or_default(secrets::read_stored_asr_key(&app));
     if api_key.trim().is_empty() {
         return Err("未配置语音识别 API Key（右键菜单 →「🎤 语音识别设置」）".to_string());
     }
@@ -6023,186 +4640,6 @@ fn cancel_shutdown() -> Result<String, String> {
     SHUTDOWN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     log_line("cancel_shutdown: 已取消");
     Ok("已取消定时关机".into())
-}
-
-/// 命令安全校验：白名单模式，只允许已知安全的查询类命令。
-/// 打开软件请走 `launch_application`，不需要 shell。
-#[cfg(windows)]
-fn validate_shell_command(command: &str) -> Result<(), String> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Err("命令为空".into());
-    }
-    // 控制字符（含换行/回车）一律拒绝：cmd 会把内嵌换行当作语句分隔符执行，
-    // 只拦 &|><` 会被 `ipconfig\n恶意命令` 这类 payload 绕过（白名单只看首 token）。
-    // 同时拒绝 %（环境变量展开）、^（cmd 转义符）、;（for 等块语句分隔符）。
-    if trimmed.chars().any(|c| c.is_control() || c == '%' || c == '^' || c == ';') {
-        return Err("命令被拦截（不允许控制字符 / % / ^ / ;）".into());
-    }
-    // 链式/重定向一律拦截
-    if trimmed.contains('&') || trimmed.contains('|') || trimmed.contains('>')
-        || trimmed.contains('<') || trimmed.contains('`')
-    {
-        return Err("命令被拦截（不允许链式/重定向/反引号）".into());
-    }
-    // 提取首个 token（命令名），支持带路径参数的调用
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    let cmd = first
-        .rsplit('\\')
-        .next()
-        .unwrap_or(first)
-        .to_lowercase();
-    // 白名单：仅允许安全的查询/信息类命令
-    const ALLOWED: &[&str] = &[
-        // 网络
-        "ipconfig", "ping", "netstat", "nslookup", "tracert", "pathping",
-        "arp", "getmac", "nbtstat",
-        // 系统信息（只读）
-        "systeminfo", "hostname", "whoami", "ver", "vol", "date", "time",
-        "driverquery",
-        // 进程/服务（只读查询）
-        "tasklist", "tasklist.exe", "query",
-        // 文件/目录（只读）
-        "dir", "tree", "type", "where",
-        // 其他安全
-        "echo", "set", "chcp", "cls", "color", "title",
-    ];
-    if !ALLOWED.iter().any(|a| cmd == *a) {
-        return Err(format!(
-            "命令被拦截（不在白名单内：{cmd}）。小助手仅支持查询类命令，打开软件请直接说"
-        ));
-    }
-    Ok(())
-}
-
-/// 命令安全校验（macOS / Linux）：白名单是这两个系统上常见的只读查询命令。
-/// 注入防护与 Windows 版思路一致：控制字符、% ^ ; 与链式/重定向/变量展开/子 shell 一律拦截。
-///
-/// 白名单刻意收得很窄：凡是既能读又能改的（ifconfig / networksetup / pmset /
-/// sysctl / launchctl / route / find -exec）都不放进来，避免"只读命令"被用成写命令。
-/// 列表里少数 macOS 专属项（sw_vers）在 Linux 上只是"允许但执行会失败"，不放宽也不收紧。
-#[cfg(unix)]
-fn validate_shell_command(command: &str) -> Result<(), String> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Err("命令为空".into());
-    }
-    // 控制字符含换行/回车：sh 会把内嵌换行当作语句分隔符执行。
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c == '%' || c == '^' || c == ';')
-    {
-        return Err("命令被拦截（不允许控制字符 / % / ^ / ;）".into());
-    }
-    // 链式/重定向/变量展开/子 shell 一律拦截
-    if trimmed.contains('&')
-        || trimmed.contains('|')
-        || trimmed.contains('>')
-        || trimmed.contains('<')
-        || trimmed.contains('\u{60}')
-        || trimmed.contains('$')
-        || trimmed.contains('(')
-        || trimmed.contains(')')
-    {
-        return Err("命令被拦截（不允许链式/重定向/变量展开/子 shell）".into());
-    }
-    // 提取首个 token（命令名），支持 /usr/bin/xxx 这种带路径的调用
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    let cmd = first.rsplit('/').next().unwrap_or(first).to_lowercase();
-    // 白名单：仅允许只读的查询/信息类命令
-    const ALLOWED: &[&str] = &[
-        // 网络（只读探测）
-        "ping", "traceroute", "nslookup", "dig", "host", "netstat",
-        // 系统信息（只读）
-        "sw_vers", "hostname", "whoami", "id", "uname", "uptime", "date", "df", "du",
-        // 进程（只读查询）
-        "ps", "lsof",
-        // 文件/目录（只读）
-        "ls", "pwd", "cat", "head", "tail", "wc", "file", "stat",
-        // 其他安全
-        "echo", "which", "whereis",
-    ];
-    if !ALLOWED.iter().any(|a| cmd == *a) {
-        return Err(format!(
-            "命令被拦截（不在白名单内：{cmd}）。小助手仅支持查询类命令，打开软件请直接说"
-        ));
-    }
-    Ok(())
-}
-
-/// 小助手 shell 调用：执行命令（chcp 65001 切 UTF-8 避免中文乱码），返回输出；
-/// 15s 超时并强制终止子进程。仅由前端在用户确认气泡允许后调用。
-/// 注意：普通“打开软件”请求应走 launch_application，不要用本命令。
-#[tauri::command]
-fn run_shell(command: String) -> Result<String, String> {
-    use std::io::Read;
-    use std::time::Duration;
-
-    validate_shell_command(&command)?;
-    log_line(&format!("run_shell: {command}"));
-    // Windows：chcp 65001 切 UTF-8 代码页，避免 cmd 内置命令 GBK 输出乱码
-    #[cfg(windows)]
-    let full = format!("chcp 65001>nul & {command}");
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = hidden_command("cmd");
-        c.args(["/C", &full]);
-        c
-    };
-    // macOS / Linux：交给 /bin/sh -c（白名单与注入防护已在 validate_shell_command 里做过）
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut c = hidden_command("/bin/sh");
-        c.args(["-c", &command]);
-        c
-    };
-    let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动失败: {e}"))?;
-
-    // 后台线程读 stdout/stderr，避免大输出阻塞
-    let (otx, orx) = std::sync::mpsc::channel();
-    let mut out = child.stdout.take().ok_or("无输出")?;
-    std::thread::spawn(move || {
-        let mut v: Vec<u8> = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        let _ = otx.send(v);
-    });
-    let (etx, erx) = std::sync::mpsc::channel();
-    let mut err = child.stderr.take().ok_or("无输出")?;
-    std::thread::spawn(move || {
-        let mut v: Vec<u8> = Vec::new();
-        let _ = err.read_to_end(&mut v);
-        let _ = etx.send(v);
-    });
-
-    // 轮询结束，超时 kill
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() > Duration::from_secs(15) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("命令执行超时（15s）已终止".into());
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            Err(e) => return Err(format!("等待失败: {e}")),
-        }
-    }
-
-    let ob = orx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    let eb = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-
-    let mut s = String::from_utf8_lossy(&ob).to_string();
-    if !eb.is_empty() {
-        s.push_str(&String::from_utf8_lossy(&eb));
-    }
-    Ok(s.trim().to_string())
 }
 
 /// 小助手“打开软件”专用：只接受应用名，解析（别名 → 系统应用 → 开始菜单快捷方式）
@@ -6714,8 +5151,6 @@ mod interaction_tests {
     }
 }
 
-
-
 /// 注册（或替换）小助手全局呼出快捷键。
 /// shortcut 为 Tauri accelerator 字符串，如 "Ctrl+Shift+A"。
 /// 注册成功后，按下该组合会向前端 emit "assistant-hotkey" 事件。
@@ -7167,26 +5602,26 @@ pub fn run() {
             model_resource_path, delete_imported_model, set_audio_enabled,
             set_pet_target, set_pet_target_speed, set_pet_tracking, clear_pet_target,
             drag_start, set_model_bounds, drag_end, set_window_size,
-            run_shell, launch_application, open_url, close_web_page, active_window_title,
+            shell::run_shell, launch_application, open_url, close_web_page, active_window_title,
             create_entry, read_text_file, write_text_file, edit_text_file, list_directory,
             get_idle_seconds, get_system_proxy,
-            set_api_key, get_api_key, send_feedback, export_feedback, feedback_text,
+            secrets::set_api_key, secrets::get_api_key, feedback::send_feedback, export_feedback, feedback::feedback_text,
             get_autostart, set_autostart, sync_interaction_regions,
             set_interacting, set_menu_open, set_window_pos_size,
             set_volume, send_notification, get_weather, fetch_lyrics,
             websearch::web_search,
             websearch::web_search_multi, websearch::read_web_page,
             list_installed_apps, open_path, lock_screen,
-            save_chat_history, clear_chat_history, load_chat_history, search_chat_history,
+            chatlog::save_chat_history, chatlog::clear_chat_history, chatlog::load_chat_history, chatlog::search_chat_history,
             assistant_memory::memory_load, assistant_memory::memory_enqueue,
             assistant_memory::memory_pending, assistant_memory::memory_pending_corrections, assistant_memory::memory_commit,
             schedule_shutdown, cancel_shutdown,
             register_assistant_shortcut, unregister_assistant_shortcut, capture_hotkey,
-            tts_synthesize, set_tts_key, get_tts_key, tts_create_voice, tts_query_voice,
-            asr_transcribe, set_asr_key, get_asr_key, asr_key_ready, asr_model_name, asr_key_info,
+            tts_synthesize, secrets::set_tts_key, secrets::get_tts_key, tts_create_voice, tts_query_voice,
+            asr_transcribe, secrets::set_asr_key, secrets::get_asr_key, asr_key_ready, asr_model_name, asr_key_info,
             wake::wake_selftest, wake::wake_encode, wake::wake_start, wake::wake_stop, wake::wake_set_paused,
             register_voice_shortcut, unregister_voice_shortcut, save_desktop_image,
-            save_image_from_url, copy_to_desktop, read_image_data_url, http_post_json,
+            shell::save_image_from_url, copy_to_desktop, read_image_data_url, shell::http_post_json,
             read_file_text_plain,
             get_mic_permission, set_mic_permission, repair_mic_permission, sync_webview_mic_permission,
             capture_screen, current_music_metadata,
@@ -7322,64 +5757,6 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod smtp_tests {
-    use super::*;
-
-    fn cfg_with(to_email: &str, to_email2: &str) -> SmtpConfig {
-        SmtpConfig {
-            smtp_server: "smtp.example.com".into(),
-            port: 465,
-            username: "sender@example.com".into(),
-            auth_code: "code".into(),
-            to_email: to_email.into(),
-            to_email2: to_email2.into(),
-        }
-    }
-
-    #[test]
-    fn single_recipient_goes_into_envelope() {
-        let cfg = cfg_with("a@example.com", "");
-        let mail = build_feedback_email(&cfg, "s".into(), "b".into()).expect("应能组装");
-        let env = mail.envelope();
-        assert_eq!(env.to().len(), 1, "只配一个收件人时信封里应只有他");
-        assert_eq!(env.to()[0].to_string(), "a@example.com");
-        // 空白的第二收件人不能被当成有效地址
-        let cfg2 = cfg_with("a@example.com", "   ");
-        let mail2 = build_feedback_email(&cfg2, "s".into(), "b".into()).expect("应能组装");
-        assert_eq!(mail2.envelope().to().len(), 1);
-    }
-
-    #[test]
-    fn second_recipient_gets_a_copy_but_is_hidden() {
-        let cfg = cfg_with("a@example.com", "b@example.com");
-        let mail = build_feedback_email(&cfg, "标题".into(), "正文".into()).expect("应能组装");
-        // 信封（= SMTP 的 RCPT TO 列表）里两个人都要有，否则第二个人收不到
-        let env = mail.envelope();
-        let tos: Vec<String> = env.to().iter().map(|a| a.to_string()).collect();
-        assert_eq!(tos.len(), 2, "两个收件人都必须进信封：{tos:?}");
-        assert!(tos.contains(&"a@example.com".to_string()));
-        assert!(tos.contains(&"b@example.com".to_string()));
-        // 但 Bcc 不会出现在正文头里：收件人互相看不到对方地址
-        let raw = String::from_utf8_lossy(&mail.formatted()).to_string();
-        assert!(raw.contains("a@example.com"), "To 头应保留第一个收件人");
-        assert!(!raw.contains("b@example.com"), "Bcc 不应出现在邮件头里");
-    }
-
-    #[test]
-    fn invalid_recipient_reports_which_one() {
-        let cfg = cfg_with("不是邮箱", "");
-        let err = build_feedback_email(&cfg, "s".into(), "b".into()).expect_err("应报错");
-        assert!(err.contains("不是邮箱"), "错误信息要指出是哪个地址：{err}");
-    }
-
-    #[test]
-    fn no_recipient_is_an_error() {
-        let cfg = cfg_with("", "");
-        assert!(build_feedback_email(&cfg, "s".into(), "b".into()).is_err());
-    }
-}
-
-#[cfg(test)]
 mod weather_tests {
     use super::*;
 
@@ -7410,58 +5787,6 @@ mod weather_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 旧版存的是"一整串 Key"：第一次读到某个供应商时把它领走，之后只属于那个供应商。
-    #[test]
-    fn api_key_store_adopts_legacy_on_first_read() {
-        let mut map = api_key_store_parse("sk-legacy-123");
-        // 槽位是空的
-        assert_eq!(api_key_store_lookup(&map, "deepseek"), None);
-        // 读取时领走
-        assert_eq!(api_key_store_adopt_legacy(&mut map, "deepseek").as_deref(), Some("sk-legacy-123"));
-        assert_eq!(api_key_store_lookup(&map, "deepseek").as_deref(), Some("sk-legacy-123"));
-        // 只领一次：别的供应商拿不到了（不会把旧 Key 发给别家）
-        assert_eq!(api_key_store_adopt_legacy(&mut map, "openai"), None);
-        assert_eq!(api_key_store_lookup(&map, "openai"), None);
-    }
-
-    /// 分供应商保存：互不覆盖，读各自的那一份。
-    #[test]
-    fn api_key_store_keeps_providers_separate() {
-        let mut map = ApiKeyStore::new();
-        api_key_store_apply(&mut map, "deepseek", "sk-ds");
-        api_key_store_apply(&mut map, "openai", "sk-oa");
-        assert_eq!(api_key_store_lookup(&map, "deepseek").as_deref(), Some("sk-ds"));
-        assert_eq!(api_key_store_lookup(&map, "openai").as_deref(), Some("sk-oa"));
-        assert_eq!(api_key_store_lookup(&map, "qwen"), None);
-        // 序列化后能原样读回
-        let raw = api_key_store_serialize(&map).unwrap();
-        let back = api_key_store_parse(&raw);
-        assert_eq!(back, map);
-    }
-
-    /// 给某个供应商保存 Key 时**不能**动旧版单 Key：否则用户先配了别家，
-    /// 还没被读过的旧 Key 就被永久删了（真实踩过的数据丢失）。
-    #[test]
-    fn api_key_store_save_never_drops_legacy() {
-        let mut map = api_key_store_parse("sk-legacy-123");
-        api_key_store_apply(&mut map, "openai", "sk-new");
-        assert_eq!(api_key_store_lookup(&map, "openai").as_deref(), Some("sk-new"));
-        // legacy 还在，等它自己的供应商来领
-        assert_eq!(api_key_store_adopt_legacy(&mut map, "deepseek").as_deref(), Some("sk-legacy-123"));
-        assert_eq!(api_key_store_lookup(&map, "deepseek").as_deref(), Some("sk-legacy-123"));
-    }
-
-    /// 保存空串 = 清空该供应商的槽位，不影响其它供应商。
-    #[test]
-    fn api_key_store_clear_only_removes_one_slot() {
-        let mut map = ApiKeyStore::new();
-        api_key_store_apply(&mut map, "deepseek", "sk-ds");
-        api_key_store_apply(&mut map, "openai", "sk-oa");
-        api_key_store_apply(&mut map, "deepseek", "   ");
-        assert_eq!(api_key_store_lookup(&map, "deepseek"), None);
-        assert_eq!(api_key_store_lookup(&map, "openai").as_deref(), Some("sk-oa"));
-    }
 
     /// sanitize_psd_name 必须剥离目录部分并强制 .psd 后缀（路径穿越第一道防线）。
     #[test]
@@ -7526,25 +5851,6 @@ mod tests {
         std::fs::remove_file(&outside).ok();
     }
 
-    /// run_shell 白名单校验：换行/控制字符/% /^/; 及链式重定向必须拦截；
-    /// 正常查询命令放行（防止 cmd /C 把内嵌换行当语句分隔符执行）。
-    /// 这条用 Windows 命令行（ipconfig / dir / type）验证白名单，只在 Windows 上跑。
-    #[cfg(windows)]
-    #[test]
-    fn shell_validation_blocks_newline_and_metachars() {
-        assert!(validate_shell_command("ipconfig").is_ok());
-        assert!(validate_shell_command("dir C:\\Users\\me").is_ok());
-        assert!(validate_shell_command("ping 8.8.8.8 -n 4").is_ok());
-        assert!(validate_shell_command("type C:\\secret.txt").is_ok());
-        assert!(validate_shell_command("ipconfig\ncalc").is_err(), "换行注入必须拦截");
-        assert!(validate_shell_command("echo a\r\nb").is_err(), "CRLF 注入必须拦截");
-        assert!(validate_shell_command("echo %PATH%").is_err(), "环境变量展开必须拦截");
-        assert!(validate_shell_command("dir ^| type C:\\x").is_err(), "cmd 转义符必须拦截");
-        assert!(validate_shell_command("echo a;b").is_err(), "分号必须拦截");
-        assert!(validate_shell_command("echo a & calc").is_err(), "链式必须拦截");
-        assert!(validate_shell_command("dir | type C:\\x").is_err(), "管道必须拦截");
-        assert!(validate_shell_command("shutdown /s").is_err(), "非白名单命令必须拦截");
-    }
 }
 
 #[cfg(test)]

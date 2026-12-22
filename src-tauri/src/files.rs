@@ -1001,6 +1001,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn gbk_roundtrip() {
+        // 这个用例锁的是「简中 Windows（ANSI 代码页 = GBK/936）下，GBK 文本能原样解码再写回」。
+        // GitHub Actions 的 windows-latest 是 en-US（CP1252），CP_ACP 不是 GBK，此时跳过；
+        // 简中机器上照常执行。
+        if unsafe { windows::Win32::Globalization::GetACP() } != 936 {
+            eprintln!("跳过 gbk_roundtrip：当前系统 ANSI 代码页不是 GBK(936)");
+            return;
+        }
         // "中文" 的 GBK 字节；中文用户的老 .txt 就是这样存的
         let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
         let (s, e) = decode_text(&gbk);

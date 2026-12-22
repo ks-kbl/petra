@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-check:
+    name: Frontend build and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build frontend
+        run: npm run build
+      - name: Run all frontend tests
+        run: npm test
+      - name: Check release guard
+        run: node scripts/check-release-guard.mjs
+
+  rust-check:
+    name: Rust check and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: windows-cargo-
+      - name: Prepare prebuilt sherpa-onnx library
+        shell: pwsh
+        run: |
+          ./scripts/fetch-sherpa.ps1
+          $lib = Join-Path $env:USERPROFILE "petra-sherpa\prebuilt\sherpa-onnx-v1.12.9-win-x64-shared"
+          $dllDir = Join-Path $lib "lib"
+          if (-not (Test-Path (Join-Path $dllDir "cargs.dll"))) {
+            Write-Host "Library contents:"
+            Get-ChildItem -Recurse $lib | Select-Object -First 40 FullName | Format-Table -AutoSize
+            throw "Prebuilt library is missing cargs.dll: $dllDir"
+          }
+          "SHERPA_LIB_PATH=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # cargo check / cargo test 用 dev profile（target/debug），打包用 release；
+          # 两个目录都预置，build.rs 发现目标已存在就会跳过复制。
+          foreach ($profile in @("debug", "release")) {
+            $dir = "src-tauri/target/$profile"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $dir "deps") | Out-Null
+            Copy-Item (Join-Path $dllDir "*.dll") $dir -Force
+            Copy-Item (Join-Path $dllDir "*.dll") (Join-Path $dir "deps") -Force
+          }
+      - name: Check Rust
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Test Rust library
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib

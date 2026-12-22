@@ -1,82 +1,14 @@
 import { imageCapability, imageCapabilityKey } from "./assistant/imageEditing";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { getCurrentWindow, LogicalPosition, PhysicalPosition, availableMonitors, primaryMonitor } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalPosition, PhysicalPosition } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 
-// ---------- 前端日志：把"看不见的"错误也写进 lasted.log ----------
-// 只弹提示不记日志的话，用户遇到问题时日志里一行都没有，事后完全无法排查。
-// 这里统一收三类：未捕获异常、资源加载失败、console.error/warn。
-const FRONTEND_ERROR_CLASS = "fe-error-banner";
+import { installFrontendLogging } from "./ui/frontendLog";
 
-/** 一分钟内最多写多少行前端日志（防止某个报错在循环里把日志刷爆） */
-const FE_LOG_MAX_PER_MIN = 40;
-let feLogWindowStart = Date.now();
-let feLogCount = 0;
-let feLogLast = "";
+// 安装前端日志 / 错误提示（未捕获异常、资源加载失败、console.error/warn）
+installFrontendLogging();
 
-function feFormat(value: unknown): string {
-  if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack ?? ""}`;
-  if (typeof value === "string") return value;
-  try {
-    const s = JSON.stringify(value);
-    return s && s.length < 600 ? s : String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-/** 写一行前端日志到 lasted.log（带限流 + 连续重复合并） */
-function logFrontend(tag: string, text: string): void {
-  const now = Date.now();
-  if (now - feLogWindowStart > 60_000) {
-    feLogWindowStart = now;
-    feLogCount = 0;
-  }
-  if (feLogCount++ > FE_LOG_MAX_PER_MIN) return;
-  // 换行压成 |，免得日志被一条异常撕成十几行
-  const line = text.replace(/\s*\n\s*/g, " | ").slice(0, 1500);
-  if (line === feLogLast) return; // 连续重复只记一次
-  feLogLast = line;
-  void invoke("debug_mark", { msg: `[frontend:${tag}] ${line}` }).catch(() => {});
-}
-
-function showFrontendError(label: string, detail: string, background: string): void {
-  logFrontend("exception", `${label}: ${detail}`);
-  // 连环报错时最多留 3 条，避免把整个窗口刷满
-  if (document.querySelectorAll(`.${FRONTEND_ERROR_CLASS}`).length >= 3) return;
-  const div = document.createElement("div");
-  div.className = FRONTEND_ERROR_CLASS;
-  div.style.cssText = `position:fixed;top:10px;left:10px;right:10px;background:${background};color:#fff;padding:10px 34px 10px 10px;font-size:12px;z-index:99999;white-space:pre-wrap;border-radius:6px;`;
-  div.textContent = `${label}: ${detail}`;
-  const close = document.createElement("button");
-  close.textContent = "✕";
-  close.title = "关闭（完整信息已写入日志 lasted.log）";
-  close.style.cssText = "position:absolute;top:6px;right:8px;background:transparent;border:0;color:#fff;font-size:14px;cursor:pointer;padding:2px 4px;";
-  close.addEventListener("click", () => div.remove());
-  div.appendChild(close);
-  document.body?.appendChild(div);
-}
-
-window.addEventListener("error", (e) => {
-  showFrontendError("启动错误", `${e.message}\n${e.error?.stack || ""}`, "#ff0000");
-});
-window.addEventListener("unhandledrejection", (e) => {
-  const reason = e.reason as { message?: string; stack?: string } | undefined;
-  showFrontendError("Promise错误", reason?.stack || reason?.message || String(e.reason), "#ff6600");
-});
-// 资源加载失败（图片/音频/脚本 404）不会冒泡到 window，只能在捕获阶段拿到；
-// 这类错误以前完全无感（表现为"没声音/没图"），现在至少日志里有记录。
-window.addEventListener(
-  "error",
-  (e) => {
-    const el = e.target as (HTMLElement & { src?: string; href?: string }) | null;
-    if (!el || typeof el.tagName !== "string") return; // 普通 JS 异常已在上面处理
-    const url = el.src || el.href || "";
-    logFrontend("resource", `<${el.tagName.toLowerCase()}> 加载失败：${url || "(无地址)"}`);
-  },
-  true,
-);
 // 心跳：Rust 侧看门狗据此判断界面是否还活着。
 // WebView 渲染进程崩溃或主线程被长任务堵死时，JS 一个错误都发不出来，
 // 只有"心跳停了"能留下线索（见 lib.rs 的 spawn_heartbeat_watchdog）。
@@ -85,19 +17,6 @@ window.setInterval(() => {
   void invoke("app_heartbeat").catch(() => {});
 }, 5000);
 
-// console.error / console.warn 也进日志：库和第三方代码往往只打控制台不抛异常
-for (const level of ["error", "warn"] as const) {
-  const original = console[level].bind(console);
-  console[level] = (...args: unknown[]) => {
-    try {
-      logFrontend(`console.${level}`, args.map(feFormat).join(" "));
-    } catch {
-      /* 日志本身不能影响主流程 */
-    }
-    original(...args);
-  };
-}
-
 import { AudioAnalyzer } from "./audio/AudioAnalyzer";
 import { BehaviorEngine } from "./autonomous/BehaviorEngine";
 import { idleDriver, type PetDriver, type PetView } from "./live2d/PetDriver";
@@ -105,6 +24,8 @@ import { Rigged2DView } from "./live2d/psd/Rigged2DView";
 import { listActions } from "./live2d/actions";
 import { setupTrashDrop } from "./features/trash/TrashHandler";
 import { setupContextMenu, type MenuItemSpec } from "./ui/ContextMenu";
+import { normalizeShortcutKey, buildAccelerator } from "./ui/hotkeyFormat";
+import { WIN, currentLogicalPos, isWindowPosOnScreen, centerOfPrimaryMonitor } from "./ui/windowPlacement";
 import { openSettingsPanel, closeSettingsPanel } from "./ui/SettingsPanel";
 import { trackEvent, incrementInteractionCount, trackAppUse, trackMusic } from "./features/diary/DiaryEventTracker";
 import { checkAndGenerateDiary, takeDiaryStorageWarning, loadDiaries } from "./features/diary/DiaryManager";
@@ -230,7 +151,6 @@ const setModelBoundsThrottled = throttle((bounds: {
 document.documentElement.style.overflow = "hidden";
 document.body.style.overflow = "hidden";
 
-const WIN = 700;
 
 
 // ---------- 陪伴时间 ----------
@@ -1227,48 +1147,6 @@ function showHotkeyCapture() {
   el.textContent = "请按下新的快捷键组合…Esc 取消";
   document.body.appendChild(el);
   hotkeyCaptureEl = el;
-}
-
-/** 把浏览器按键归一成 Tauri 全局快捷键加速器里的键名（字母/数字/功能键/常用命名键） */
-function normalizeShortcutKey(e: KeyboardEvent): string | null {
-  const key = e.key;
-  // 单个字母/数字直接可用（字母统一小写，加速器解析不区分大小写）
-  if (key.length === 1 && /[a-zA-Z0-9]/.test(key)) {
-    return /[a-zA-Z]/.test(key) ? key.toLowerCase() : key;
-  }
-  const named: Record<string, string> = {
-    " ": "Space",
-    Space: "Space",
-    Enter: "Enter",
-    Tab: "Tab",
-    Escape: "Escape",
-    Backspace: "Backspace",
-    Delete: "Delete",
-    Insert: "Insert",
-    Home: "Home",
-    End: "End",
-    PageUp: "PageUp",
-    PageDown: "PageDown",
-    ArrowUp: "ArrowUp",
-    ArrowDown: "ArrowDown",
-    ArrowLeft: "ArrowLeft",
-    ArrowRight: "ArrowRight",
-    CapsLock: "CapsLock",
-  };
-  if (named[key]) return named[key];
-  // 功能键 F1~F24
-  if (/^F\d{1,2}$/.test(e.code)) return e.code;
-  return null;
-}
-
-/** 由一次按键事件拼出 accelerator 字符串，如 "Ctrl+Shift+A" */
-function buildAccelerator(e: KeyboardEvent, key: string): string {
-  const mods: string[] = [];
-  if (e.ctrlKey) mods.push("Ctrl");
-  if (e.altKey) mods.push("Alt");
-  if (e.shiftKey) mods.push("Shift");
-  if (e.metaKey) mods.push("Super");
-  return [...mods, key].join("+");
 }
 
 /** 捕获一个新的呼出快捷键（返回 accelerator；Esc 或异常返回 null） */
@@ -2559,68 +2437,6 @@ async function onWakeWord(): Promise<void> {
   if (!playCachedWakeReply(reply)) speakLocal(reply);
   void openAssistant(getModelRect());
 }
-
-async function currentLogicalPos(win: Awaited<ReturnType<typeof getCurrentWindow>>) {
-  try {
-    const scale = await win.scaleFactor();
-    const p = await win.outerPosition();
-    // outerPosition 返回物理像素 → 转逻辑（引擎内部全逻辑坐标）
-    return { x: p.x / scale, y: p.y / scale };
-  } catch {
-    return { x: 100, y: 100 };
-  }
-}
-
-/** 至少要有这么多逻辑像素同时落在某块屏上，才算"看得见" */
-const MIN_VISIBLE_SPAN = 120;
-
-function monitorLogicalRect(m: { position: { x: number; y: number }; size: { width: number; height: number }; scaleFactor: number }) {
-  const s = m.scaleFactor || 1;
-  return {
-    left: m.position.x / s,
-    top: m.position.y / s,
-    width: m.size.width / s,
-    height: m.size.height / s,
-  };
-}
-
-/**
- * 这个窗口位置还看得见吗？
- *
- * 恢复上次保存的位置时用。显示器被拔掉、分辨率/缩放改了、或者笔记本从扩展屏拔下来，
- * 保存的坐标就可能完全在金外 —— 窗口照常创建、托盘图标也在，但用户什么都看不到。
- * 混合 DPI 下 monitor.position/size 是物理像素，按各自 scaleFactor 换成逻辑再比。
- */
-async function isWindowPosOnScreen(p: { x: number; y: number }): Promise<boolean> {
-  try {
-    const monitors = await availableMonitors();
-    if (!monitors.length) return true; // 拿不到信息时不要误判
-    return monitors.some((m) => {
-      const r = monitorLogicalRect(m);
-      const overlapX = Math.min(p.x + WIN, r.left + r.width) - Math.max(p.x, r.left);
-      const overlapY = Math.min(p.y + WIN, r.top + r.height) - Math.max(p.y, r.top);
-      return overlapX >= MIN_VISIBLE_SPAN && overlapY >= MIN_VISIBLE_SPAN;
-    });
-  } catch {
-    return true;
-  }
-}
-
-/** 主屏工作区正中（拿不到信息时退回屏幕坐标 100,100） */
-async function centerOfPrimaryMonitor(): Promise<{ x: number; y: number }> {
-  try {
-    const m = (await primaryMonitor()) ?? (await availableMonitors())[0];
-    if (!m) return { x: 100, y: 100 };
-    const r = monitorLogicalRect(m);
-    return {
-      x: Math.round(r.left + (r.width - WIN) / 2),
-      y: Math.round(r.top + (r.height - WIN) / 2),
-    };
-  } catch {
-    return { x: 100, y: 100 };
-  }
-}
-
 
 /** 清空元素内容（安全方式） */
 function clearElement(el: HTMLElement) {
