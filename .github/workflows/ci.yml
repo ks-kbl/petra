@@ -53,11 +53,15 @@ jobs:
             throw "Prebuilt library is missing cargs.dll: $dllDir"
           }
           "SHERPA_LIB_PATH=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $rel = "src-tauri/target/release"
-          New-Item -ItemType Directory -Force -Path $rel | Out-Null
-          New-Item -ItemType Directory -Force -Path (Join-Path $rel "deps") | Out-Null
-          Copy-Item (Join-Path $dllDir "*.dll") $rel -Force
-          Copy-Item (Join-Path $dllDir "*.dll") (Join-Path $rel "deps") -Force
+          # cargo check / cargo test 用 dev profile（target/debug），打包用 release；
+          # 两个目录都预置，build.rs 发现目标已存在就会跳过复制。
+          foreach ($profile in @("debug", "release")) {
+            $dir = "src-tauri/target/$profile"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $dir "deps") | Out-Null
+            Copy-Item (Join-Path $dllDir "*.dll") $dir -Force
+            Copy-Item (Join-Path $dllDir "*.dll") (Join-Path $dir "deps") -Force
+          }
       - name: Check Rust
         run: cargo check --manifest-path src-tauri/Cargo.toml
       - name: Test Rust library

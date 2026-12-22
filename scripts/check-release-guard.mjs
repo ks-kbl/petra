@@ -28,7 +28,10 @@ const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
 const updater = conf?.plugins?.updater ?? {};
 const keyId = keyIdOf(updater.pubkey);
 const endpoint = String((updater.endpoints || [])[0] || "");
-const ref = String(process.env.GITHUB_REF_NAME || "").trim();
+// 只有真正的 tag 构建才校验版本号；PR 的 refs/pull/xx/merge 不是版本 tag。
+const ref = String(process.env.GITHUB_REF || "").startsWith("refs/tags/")
+  ? String(process.env.GITHUB_REF_NAME || "").trim()
+  : "";
 const tagVersion = ref.replace(/^v/, "");
 
 const errors = [];
